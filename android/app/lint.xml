@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- UniFFI 0.33 generated boilerplate emits java.lang.ref.Reference.reachabilityFence (API 28)
+         while Scytale targets minSdk = 26; keep full NewApi checking enabled on all app sources. -->
+    <issue id="NewApi">
+        <ignore path="**/build/generated/uniffi/**" />
+    </issue>
+</lint>
