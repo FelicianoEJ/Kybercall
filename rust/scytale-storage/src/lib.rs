@@ -4,6 +4,7 @@
 pub mod error;
 pub mod models;
 pub mod signal_store;
+pub mod sqlcipher_provider;
 pub mod vault;
 
 pub use error::{StorageError, StorageResult};

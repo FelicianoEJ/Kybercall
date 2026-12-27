@@ -73,57 +73,61 @@ android {
     }
 }
 
-val buildRustHostForBindgen by tasks.registering(Exec::class) {
-    group = "rust"
-    description = "Build host libscytale_ffi.so so uniffi-bindgen can inspect exported symbols"
-    workingDir = rustWorkspaceDir
-    commandLine("cargo", "build", "-p", "scytale-ffi")
-}
+val abisList = ((findProperty("scytale.abis") as String?) ?: "arm64-v8a,x86_64")
+    .split(",")
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+val isRustRelease = (findProperty("scytale.rustRelease") as String?) == "true"
 
-val generateUniffiKotlin by tasks.registering(Exec::class) {
-    group = "rust"
-    description = "Generate Kotlin bindings from Rust UniFFI scaffolding"
-    dependsOn(buildRustHostForBindgen)
-    workingDir = rustWorkspaceDir
-    val outDir = generatedUniffiDir.get().asFile
-    doFirst { outDir.mkdirs() }
-    commandLine(
-        "cargo", "run", "-p", "scytale-ffi", "--features", "bindgen-cli",
-        "--bin", "uniffi-bindgen", "--",
-        "generate",
-        "--library", rustWorkspaceDir.resolve("target/debug/libscytale_ffi.so").absolutePath,
-        "--language", "kotlin",
-        "--out-dir", outDir.absolutePath
-    )
+fun abiToRustTriple(abi: String): String = when (abi) {
+    "arm64-v8a" -> "aarch64-linux-android"
+    "x86_64" -> "x86_64-linux-android"
+    else -> error("Unsupported 64-bit ABI: $abi")
 }
 
 val buildRustAndroid by tasks.registering(Exec::class) {
     group = "rust"
     description = "Cross-compile libscytale_ffi.so for 64-bit Android (arm64-v8a + x86_64) with 16 KB page alignment"
     workingDir = rustWorkspaceDir
-    doFirst { jniLibsDir.mkdirs() }
     val existingRustFlags = System.getenv("RUSTFLAGS") ?: ""
     val pageAlignFlags = "-C link-arg=-Wl,-z,max-page-size=16384"
     environment("RUSTFLAGS", "$existingRustFlags $pageAlignFlags".trim())
-    if (System.getenv("ANDROID_NDK_HOME").isNullOrBlank()) {
-        environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
-    }
-    val abisProp = (findProperty("scytale.abis") as String?) ?: "arm64-v8a,x86_64"
-    val abiArgs = abisProp.split(",").map { it.trim() }.filter { it.isNotEmpty() }.flatMap { listOf("-t", it) }
-    val isRelease = (findProperty("scytale.rustRelease") as String?) == "true"
+    environment(
+        "LIBSQLITE3_FLAGS",
+        "-DSQLCIPHER_CRYPTO_CUSTOM=scytale_sqlcipher_provider_setup"
+    )
+
+    val abiArgs = abisList.flatMap { listOf("-t", it) }
     val cmd = mutableListOf("cargo", "ndk")
     cmd.addAll(abiArgs)
     cmd.addAll(listOf("--platform", "26", "-o", jniLibsDir.absolutePath, "build", "-p", "scytale-ffi"))
-    if (isRelease) cmd.add("--release")
+    if (isRustRelease) cmd.add("--release")
     commandLine(cmd)
+
+    doFirst {
+        jniLibsDir.mkdirs()
+        if (System.getenv("ANDROID_NDK_HOME").isNullOrBlank()) {
+            environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+        }
+    }
+
     doLast {
-        val llvmStrip = android.ndkDirectory
-            .resolve("toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip")
+        val prebuiltDir = android.ndkDirectory.resolve("toolchains/llvm/prebuilt")
+        val llvmStrip = prebuiltDir.listFiles()
+            ?.filter { it.isDirectory }
+            ?.flatMap { hostDir ->
+                listOf(
+                    hostDir.resolve("bin/llvm-strip.exe"),
+                    hostDir.resolve("bin/llvm-strip")
+                )
+            }
+            ?.firstOrNull { it.exists() }
+
         jniLibsDir.listFiles()?.filter { it.isDirectory }?.forEach { abiDir ->
             abiDir.listFiles()?.forEach { so ->
                 if (so.extension == "so" && so.name != "libscytale_ffi.so") {
                     so.delete()
-                } else if (so.name == "libscytale_ffi.so" && llvmStrip.exists()) {
+                } else if (so.name == "libscytale_ffi.so" && llvmStrip != null) {
                     val proc = ProcessBuilder(llvmStrip.absolutePath, "--strip-unneeded", so.absolutePath)
                         .inheritIO()
                         .start()
@@ -134,6 +138,25 @@ val buildRustAndroid by tasks.registering(Exec::class) {
             }
         }
     }
+}
+
+val generateUniffiKotlin by tasks.registering(Exec::class) {
+    group = "rust"
+    description = "Generate Kotlin bindings directly from the unstripped cross-compiled Android .so (works on Windows/macOS/Linux)"
+    dependsOn(buildRustAndroid)
+    workingDir = rustWorkspaceDir
+    val outDir = generatedUniffiDir.get().asFile
+    val profileDir = if (isRustRelease) "release" else "debug"
+    val firstTriple = abiToRustTriple(abisList.first())
+    val unstrippedAndroidSo = rustWorkspaceDir.resolve("target/$firstTriple/$profileDir/libscytale_ffi.so")
+    doFirst { outDir.mkdirs() }
+    commandLine(
+        "cargo", "run", "-p", "uniffi-bindgen-cli", "--",
+        "generate",
+        "--library", unstrippedAndroidSo.absolutePath,
+        "--language", "kotlin",
+        "--out-dir", outDir.absolutePath
+    )
 }
 
 val skipRustBuild = (findProperty("scytale.skipRustBuild") as String?) == "true"

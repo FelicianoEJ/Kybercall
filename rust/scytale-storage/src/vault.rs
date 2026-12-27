@@ -120,6 +120,10 @@ impl ScytaleVault {
     }
 
     fn configure_and_migrate(conn: Connection, key: &[u8]) -> StorageResult<Self> {
+        // Ensure linkers retain the custom pure-Rust SQLCipher crypto provider symbol.
+        std::hint::black_box(
+            crate::sqlcipher_provider::scytale_sqlcipher_provider_setup as *const (),
+        );
         let mut hex_key = hex::encode(key);
         let mut pragma = format!("PRAGMA key = \"x'{hex_key}'\";");
         let exec_res = conn.execute_batch(&pragma);
