@@ -101,7 +101,7 @@ class ScytaleReachabilityService : Service() {
                 "P2P Background Reachability",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps Scytale reachable for serverless peer-to-peer calls without FCM."
+                description = "Keeps Scytale reachable for serverless peer-to-peer calls and messages without FCM."
                 setShowBadge(false)
             }
             mgr.createNotificationChannel(channel)

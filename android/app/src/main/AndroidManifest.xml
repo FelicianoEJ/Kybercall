@@ -96,7 +96,11 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Serverless peer-to-peer incoming call listener over QUIC and user-configured decentralized relays" />
+                android:value="Serverless peer-to-peer incoming call and message listener over QUIC and user-configured decentralized relays" />
         </service>
+
+        <receiver
+            android:name=".telecom.ScytaleMessageActionReceiver"
+            android:exported="false" />
     </application>
 </manifest>

@@ -26,6 +26,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -47,6 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import org.scytale.app.bridge.ScytaleRepository
+import org.scytale.app.telecom.ScytaleMessageNotifier
 import org.scytale.app.ui.call.ActiveCallScreen
 import org.scytale.app.ui.call.LoopbackDiagnosticScreen
 import org.scytale.app.ui.chat.ChatScreen
@@ -66,11 +68,13 @@ import uniffi.scytale_ffi.FfiCallPhase
 import uniffi.scytale_ffi.scytaleVersion
 
 /**
- * Deep-link target parsed from `scytale://pair?...` or `scytale-net://profile?...` Intents.
+ * Deep-link target parsed from `scytale://pair?...`, `scytale-net://profile?...`,
+ * or incoming encrypted chat notification taps.
  */
 sealed class ScytaleDeepLink {
     data class ContactPairing(val uri: String) : ScytaleDeepLink()
     data class NetworkProfileImport(val uri: String) : ScytaleDeepLink()
+    data class OpenChat(val peerId: String) : ScytaleDeepLink()
 }
 
 object ScytaleDeepLinkParser {
@@ -144,8 +148,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as ScytaleApp).repository.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        (application as ScytaleApp).repository.setAppInForeground(false)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIntent(intent)
     }
 
@@ -164,6 +179,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        val chatPeerId = intent?.getStringExtra(ScytaleMessageNotifier.EXTRA_OPEN_CHAT_PEER_ID)
+            ?.takeIf { it.isNotBlank() }
+        if (chatPeerId != null) {
+            pendingDeepLink.value = ScytaleDeepLink.OpenChat(chatPeerId)
+            return
+        }
         val data = intent?.dataString ?: return
         ScytaleDeepLinkParser.parse(data)?.let { pendingDeepLink.value = it }
     }
@@ -260,11 +281,19 @@ private fun ScytaleRootHost(
 
     val navController = rememberNavController()
 
-    // Route incoming scytale:// or scytale-net:// deep links automatically
-    LaunchedEffect(deepLink) {
-        when (deepLink) {
+    // Route incoming scytale://, scytale-net://, or chat notification taps automatically
+    LaunchedEffect(deepLink, contacts) {
+        when (val link = deepLink) {
             is ScytaleDeepLink.ContactPairing -> navController.navigate("pairing")
             is ScytaleDeepLink.NetworkProfileImport -> navController.navigate("network")
+            is ScytaleDeepLink.OpenChat -> {
+                if (contacts.any { it.peerId == link.peerId }) {
+                    navController.navigate("chat/${link.peerId}") {
+                        launchSingleTop = true
+                    }
+                    onConsumeDeepLink()
+                }
+            }
             null -> Unit
         }
     }
@@ -305,6 +334,10 @@ private fun ScytaleRootHost(
                 arguments = listOf(navArgument("peerId") { type = NavType.StringType })
             ) { entry ->
                 val peerId = entry.arguments?.getString("peerId").orEmpty()
+                DisposableEffect(peerId) {
+                    repo.setActiveChatPeer(peerId)
+                    onDispose { repo.setActiveChatPeer(null) }
+                }
                 val contact = contacts.firstOrNull { it.peerId == peerId }
                 if (contact != null) {
                     ChatScreen(

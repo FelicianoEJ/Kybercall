@@ -30,7 +30,9 @@ import org.scytale.app.media.AudioCallPipeline
 import org.scytale.app.media.VideoCallPipeline
 import org.scytale.app.media.VideoCallSettings
 import org.scytale.app.security.AndroidKeystoreVault
+import org.scytale.app.telecom.ChatNotificationFormat
 import org.scytale.app.telecom.ScytaleCallService
+import org.scytale.app.telecom.ScytaleMessageNotifier
 import org.scytale.app.telecom.ScytaleReachabilityService
 import org.scytale.app.telecom.ScytaleTelecomManager
 import org.scytale.app.ui.chat.ChatAttachmentHelpers
@@ -87,6 +89,13 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
 
     val logStore = ScytaleLogStore(appContext)
     val themeStore = ScytaleThemeStore(appContext)
+    private val messageNotifier = ScytaleMessageNotifier(appContext)
+
+    @Volatile
+    private var appInForeground: Boolean = false
+
+    @Volatile
+    private var activeChatPeerId: String? = null
 
     private val attachmentCache =
         object : LinkedHashMap<String, FfiChatAttachment>(32, 0.75f, true) {
@@ -708,10 +717,44 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         _metrics.value = metrics
     }
 
+    fun setAppInForeground(inForeground: Boolean) {
+        appInForeground = inForeground
+        if (inForeground) {
+            activeChatPeerId?.let { markChatRead(it) }
+        }
+    }
+
+    fun setActiveChatPeer(peerId: String?) {
+        activeChatPeerId = peerId
+        if (peerId != null && appInForeground) {
+            markChatRead(peerId)
+        }
+    }
+
     override fun onChatMessageReceived(message: FfiChatMessage) {
         ScytaleLog.i(TAG, "Received E2EE chat msg ${message.messageId.take(8)} from ${message.peerId.take(10)}")
         upsertLocalChatMessage(message)
-        scope.launch { refreshChatSummaries() }
+        scope.launch {
+            refreshChatSummaries()
+            if (!message.outgoing) {
+                if (ChatNotificationFormat.shouldNotify(appInForeground, activeChatPeerId, message.peerId)) {
+                    val senderAlias = _contacts.value
+                        .firstOrNull { it.peerId == message.peerId }
+                        ?.alias
+                        ?: runCatching {
+                            engine?.listContacts()?.firstOrNull { it.peerId == message.peerId }?.alias
+                        }.getOrNull()
+                        ?: message.peerId.take(12)
+                    messageNotifier.notifyIncomingMessage(
+                        peerId = message.peerId,
+                        senderAlias = senderAlias,
+                        message = message,
+                    )
+                } else {
+                    markChatRead(message.peerId)
+                }
+            }
+        }
     }
 
     override fun onChatDeliveryUpdated(
@@ -847,6 +890,7 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
     }
 
     fun markChatRead(peerId: String) {
+        messageNotifier.cancelForPeer(peerId)
         scope.launch {
             val eng = engine ?: return@launch
             runCatching {

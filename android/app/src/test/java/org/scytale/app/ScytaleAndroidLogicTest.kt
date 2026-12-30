@@ -422,4 +422,42 @@ class ScytaleAndroidLogicTest {
             org.scytale.app.ui.chat.ChatAttachmentHelpers.sanitizeFileName("   ")
         )
     }
+
+    @Test
+    fun chatNotificationFormatHandlesTextAttachmentsIdsAndForegroundSuppression() {
+        assertEquals(
+            "Hello from cellular!",
+            org.scytale.app.telecom.ChatNotificationFormat.formatPreviewText("  Hello from cellular! ", null, null)
+        )
+        assertEquals(
+            "\uD83D\uDCF7 Sent a photo",
+            org.scytale.app.telecom.ChatNotificationFormat.formatPreviewText("", "sunset.jpg", "image/jpeg")
+        )
+        assertEquals(
+            "\uD83D\uDCF7 Look at this",
+            org.scytale.app.telecom.ChatNotificationFormat.formatPreviewText("Look at this", "sunset.jpg", "image/jpeg")
+        )
+        assertEquals(
+            "\uD83D\uDCCE Sent specs.pdf",
+            org.scytale.app.telecom.ChatNotificationFormat.formatPreviewText("", "specs.pdf", "application/pdf")
+        )
+        assertEquals(
+            "\uD83D\uDCCE specs.pdf · Please review",
+            org.scytale.app.telecom.ChatNotificationFormat.formatPreviewText("Please review", "specs.pdf", "application/pdf")
+        )
+
+        // Notification IDs are deterministic and never collide with call (4101) / reachability (4102) / summary (4999)
+        val idA = org.scytale.app.telecom.ChatNotificationFormat.notificationIdForPeer("peer-alpha")
+        val idB = org.scytale.app.telecom.ChatNotificationFormat.notificationIdForPeer("peer-beta")
+        assertEquals(idA, org.scytale.app.telecom.ChatNotificationFormat.notificationIdForPeer("peer-alpha"))
+        assertTrue(idA >= 5_000 && idA < 60_000)
+        assertTrue(idB >= 5_000 && idB < 60_000)
+
+        // Notify in background (even if chat screen was last open!), notify on another screen or another peer,
+        // suppress only when app is actively in foreground on that exact chat thread
+        assertTrue(org.scytale.app.telecom.ChatNotificationFormat.shouldNotify(false, "peer-a", "peer-a"))
+        assertTrue(org.scytale.app.telecom.ChatNotificationFormat.shouldNotify(true, null, "peer-a"))
+        assertTrue(org.scytale.app.telecom.ChatNotificationFormat.shouldNotify(true, "peer-b", "peer-a"))
+        assertEquals(false, org.scytale.app.telecom.ChatNotificationFormat.shouldNotify(true, "peer-a", "peer-a"))
+    }
 }
