@@ -71,4 +71,4 @@ scytale-core = { path = "scytale-core" }
 opt-level = "z"
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+strip = "debuginfo"
