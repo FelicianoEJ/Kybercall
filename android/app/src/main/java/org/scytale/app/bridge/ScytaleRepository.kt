@@ -1,11 +1,15 @@
 package org.scytale.app.bridge
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.telecom.DisconnectCause
 import android.util.Log
 import android.view.Surface
@@ -27,9 +31,16 @@ import org.scytale.app.logging.ScytaleLog
 import org.scytale.app.logging.ScytaleLogLevel
 import org.scytale.app.logging.ScytaleLogStore
 import org.scytale.app.media.AudioCallPipeline
+import org.scytale.app.media.MediaPolicyEvaluator
+import org.scytale.app.media.ScytaleMediaConfig
+import org.scytale.app.media.ScytaleMediaStore
 import org.scytale.app.media.VideoCallPipeline
 import org.scytale.app.media.VideoCallSettings
+import org.scytale.app.media.VoiceNotePlayer
 import org.scytale.app.security.AndroidKeystoreVault
+import org.scytale.app.security.ScytaleSecurityStore
+import org.scytale.app.security.ScytaleSelfDestruct
+import org.scytale.app.security.SecurityPolicyEvaluator
 import org.scytale.app.telecom.ChatNotificationFormat
 import org.scytale.app.telecom.ScytaleCallService
 import org.scytale.app.telecom.ScytaleMessageNotifier
@@ -48,6 +59,9 @@ import uniffi.scytale_ffi.FfiChatThreadSummary
 import uniffi.scytale_ffi.FfiContactInfo
 import uniffi.scytale_ffi.FfiDecryptedMediaFrame
 import uniffi.scytale_ffi.FfiEndpointProbeResult
+import uniffi.scytale_ffi.FfiFileTransferProgress
+import uniffi.scytale_ffi.FfiGroupChat
+import uniffi.scytale_ffi.FfiGroupMessage
 import uniffi.scytale_ffi.FfiHttpHeaderEntry
 import uniffi.scytale_ffi.FfiIncomingCallInfo
 import uniffi.scytale_ffi.FfiLocalIdentity
@@ -64,17 +78,20 @@ import uniffi.scytale_ffi.ScytaleEngine
 import uniffi.scytale_ffi.ScytaleEventListener
 import uniffi.scytale_ffi.setRustLogLevel
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Arrays
+import java.util.Collections
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Central Android lifecycle owner bridging the Rust UniFFI [ScytaleEngine], hardware-backed
- * [AndroidKeystoreVault], persistent [ScytaleLogStore], Jetpack Core-Telecom [ScytaleTelecomManager],
- * foreground services, encrypted chat threads, customizable glass theme, and hardware
- * [AudioCallPipeline] / [VideoCallPipeline] into reactive [StateFlow]s.
+ * [AndroidKeystoreVault], biometric/self-destruct [ScytaleSecurityStore], media/storage policy
+ * [ScytaleMediaStore], persistent [ScytaleLogStore], Jetpack Core-Telecom [ScytaleTelecomManager],
+ * foreground services, encrypted 1:1 & group chats, chunked E2EE file transfers, asynchronous voice
+ * notes, customizable glass theme, and hardware [AudioCallPipeline] / [VideoCallPipeline].
  */
 class ScytaleRepository(private val appContext: Context) : ScytaleEventListener {
 
@@ -86,9 +103,14 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val hangingUp = AtomicBoolean(false)
+    private val connectivityRegistered = AtomicBoolean(false)
+    private val activeDownloads = Collections.synchronizedSet(HashSet<String>())
 
     val logStore = ScytaleLogStore(appContext)
     val themeStore = ScytaleThemeStore(appContext)
+    val securityStore = ScytaleSecurityStore(appContext)
+    val mediaStore = ScytaleMediaStore(appContext)
+    val voicePlayer = VoiceNotePlayer(appContext)
     private val messageNotifier = ScytaleMessageNotifier(appContext)
 
     @Volatile
@@ -96,6 +118,9 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
 
     @Volatile
     private var activeChatPeerId: String? = null
+
+    @Volatile
+    private var activeGroupId: String? = null
 
     private val attachmentCache =
         object : LinkedHashMap<String, FfiChatAttachment>(32, 0.75f, true) {
@@ -124,6 +149,14 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
     private val _initError = MutableStateFlow<String?>(null)
     val initError: StateFlow<String?> = _initError.asStateFlow()
 
+    private val _isAppLocked = MutableStateFlow(
+        SecurityPolicyEvaluator.shouldLockOnColdStart(securityStore.config.value)
+    )
+    val isAppLocked: StateFlow<Boolean> = _isAppLocked.asStateFlow()
+
+    private val _isWiping = MutableStateFlow(false)
+    val isWiping: StateFlow<Boolean> = _isWiping.asStateFlow()
+
     private val _onboardingComplete = MutableStateFlow(false)
     val onboardingComplete: StateFlow<Boolean> = _onboardingComplete.asStateFlow()
 
@@ -136,11 +169,21 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
     private val _contacts = MutableStateFlow<List<FfiContactInfo>>(emptyList())
     val contacts: StateFlow<List<FfiContactInfo>> = _contacts.asStateFlow()
 
+    private val _groups = MutableStateFlow<List<FfiGroupChat>>(emptyList())
+    val groups: StateFlow<List<FfiGroupChat>> = _groups.asStateFlow()
+
     private val _chatSummaries = MutableStateFlow<Map<String, FfiChatThreadSummary>>(emptyMap())
     val chatSummaries: StateFlow<Map<String, FfiChatThreadSummary>> = _chatSummaries.asStateFlow()
 
     private val _chatMessagesByPeer = MutableStateFlow<Map<String, List<FfiChatMessage>>>(emptyMap())
     val chatMessagesByPeer: StateFlow<Map<String, List<FfiChatMessage>>> = _chatMessagesByPeer.asStateFlow()
+
+    private val _groupMessagesById = MutableStateFlow<Map<String, List<FfiGroupMessage>>>(emptyMap())
+    val groupMessagesById: StateFlow<Map<String, List<FfiGroupMessage>>> = _groupMessagesById.asStateFlow()
+
+    private val _fileTransferProgress = MutableStateFlow<Map<String, FfiFileTransferProgress>>(emptyMap())
+    val fileTransferProgress: StateFlow<Map<String, FfiFileTransferProgress>> =
+        _fileTransferProgress.asStateFlow()
 
     private val _callHistory = MutableStateFlow<List<FfiCallLogEntry>>(emptyList())
     val callHistory: StateFlow<List<FfiCallLogEntry>> = _callHistory.asStateFlow()
@@ -207,6 +250,34 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         videoPipeline.applyVideoSettings(settings, hardwareExposureSupported)
     }
 
+    fun updateMediaConfig(transform: (ScytaleMediaConfig) -> ScytaleMediaConfig) {
+        val prev = mediaStore.config.value
+        val next = mediaStore.update(transform)
+        if (next.incomingPreference != prev.incomingPreference ||
+            next.autoDownloadWifiMb != prev.autoDownloadWifiMb
+        ) {
+            scope.launch {
+                runCatching {
+                    engine?.setLocalMediaPreference(
+                        preferredPhotoQuality = next.incomingPreference.wireCode.toUInt(),
+                        preferredMaxInlineMb = next.autoDownloadWifiMb.toUInt(),
+                        broadcastToContacts = next.incomingPreference != prev.incomingPreference,
+                    )
+                }
+            }
+        }
+    }
+
+    fun shredExportCacheNow(): Int {
+        val count = mediaStore.shredExportCache(appContext)
+        _statusBanner.value = if (count > 0) {
+            "Shredded $count temporary export file(s)"
+        } else {
+            "Temporary export cache is already clean"
+        }
+        return count
+    }
+
     fun updateLogConfig(enabled: Boolean, minLevel: ScytaleLogLevel, maxSizeBytes: Long) {
         val updated = logStore.updateConfig(enabled, minLevel, maxSizeBytes)
         val rustLvl = if (updated.enabled) updated.minLevel.toFfi() else FfiLogLevel.OFF
@@ -221,8 +292,21 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         scope.launch {
             var rawKey: ByteArray? = null
             try {
+                // Enforce inactivity dead-man self-destruct BEFORE opening any persisted vault!
+                val secCfg = securityStore.config.value
+                var autoWipedForInactivity = false
+                if (SecurityPolicyEvaluator.shouldAutoWipeForInactivity(secCfg, System.currentTimeMillis())) {
+                    performDiskAndKeystoreWipeLocked()
+                    autoWipedForInactivity = true
+                }
+
                 _onboardingComplete.value = keystoreVault.isOnboardingComplete()
                 _alwaysReachable.value = keystoreVault.isAlwaysReachableEnabled()
+                _isAppLocked.value = _onboardingComplete.value &&
+                    SecurityPolicyEvaluator.shouldLockOnColdStart(securityStore.config.value)
+                if (!_isAppLocked.value && _onboardingComplete.value) {
+                    securityStore.recordUnlockSuccess()
+                }
 
                 val cfg = logStore.config.value
                 ScytaleAndroidJni.initContext(appContext)
@@ -240,16 +324,31 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
                 opened.setEventListener(this@ScytaleRepository)
                 engine = opened
 
+                val mediaCfg = mediaStore.config.value
+                runCatching {
+                    opened.setLocalMediaPreference(
+                        preferredPhotoQuality = mediaCfg.incomingPreference.wireCode.toUInt(),
+                        preferredMaxInlineMb = mediaCfg.autoDownloadWifiMb.toUInt(),
+                        broadcastToContacts = false,
+                    )
+                }
+
                 refreshAllStateLocked(opened)
-                registerConnectivityObserver()
+                if (connectivityRegistered.compareAndSet(false, true)) {
+                    registerConnectivityObserver()
+                }
                 if (_alwaysReachable.value) {
                     ScytaleReachabilityService.start(
                         appContext,
                         _activeProfile.value?.name ?: "Zero-Server (LAN & Direct)"
                     )
                 }
+                if (autoWipedForInactivity) {
+                    _statusBanner.value = "Vault self-destructed after inactivity limit"
+                }
                 ScytaleLog.i(TAG, "ScytaleEngine initialized successfully")
                 _initialized.value = true
+                launch { runCatching { opened.flushPendingDeliveries() } }
             } catch (t: Throwable) {
                 ScytaleLog.e(TAG, "Failed to initialize ScytaleEngine", t)
                 _initError.value = t.message ?: "Failed to unlock encrypted Scytale vault"
@@ -717,27 +816,216 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         _metrics.value = metrics
     }
 
+    // ---- Biometric Vault Lock & Complete Self-Destruct Wipe ----
+
     fun setAppInForeground(inForeground: Boolean) {
         appInForeground = inForeground
-        if (inForeground) {
-            activeChatPeerId?.let { markChatRead(it) }
+        val now = System.currentTimeMillis()
+        if (!inForeground) {
+            securityStore.recordBackgrounded(now)
+            if (mediaStore.config.value.autoClearExportCache) {
+                scope.launch { runCatching { mediaStore.shredExportCache(appContext) } }
+            }
+            val cfg = securityStore.config.value
+            if (_onboardingComplete.value && cfg.biometricLockEnabled && cfg.autoLockTimeoutSeconds <= 0) {
+                _isAppLocked.value = true
+            }
+            return
         }
+
+        val cfg = securityStore.config.value
+        if (SecurityPolicyEvaluator.shouldAutoWipeForInactivity(cfg, now)) {
+            executeSelfDestructWipe("inactivity")
+            return
+        }
+        if (_onboardingComplete.value && SecurityPolicyEvaluator.shouldLockOnResume(cfg, now)) {
+            _isAppLocked.value = true
+            return
+        }
+        if (!_isAppLocked.value && _onboardingComplete.value) {
+            securityStore.recordUnlockSuccess(now)
+            activeChatPeerId?.let { markChatRead(it) }
+            activeGroupId?.let { markGroupRead(it) }
+            scope.launch { runCatching { engine?.flushPendingDeliveries() } }
+        }
+    }
+
+    fun lockNow() {
+        if (mediaStore.config.value.autoClearExportCache) {
+            scope.launch { runCatching { mediaStore.shredExportCache(appContext) } }
+        }
+        if (securityStore.config.value.biometricLockEnabled) {
+            _isAppLocked.value = true
+        }
+    }
+
+    fun unlockApp() {
+        securityStore.recordUnlockSuccess()
+        _isAppLocked.value = false
+        activeChatPeerId?.let { markChatRead(it) }
+        activeGroupId?.let { markGroupRead(it) }
+        scope.launch { runCatching { engine?.flushPendingDeliveries() } }
+    }
+
+    fun recordFailedUnlock() {
+        val triggeredWipe = securityStore.recordUnlockFailure()
+        if (triggeredWipe) {
+            executeSelfDestructWipe("failed_attempts")
+        }
+    }
+
+    /**
+     * Irreversible Panic / Self-Destruct Wipe:
+     * Tears down active calls/audio/services, shuts down Rust Iroh + SQLCipher handles,
+     * shreds the encrypted database (`-wal`/`-shm`/`-journal`), encrypted `e2ee_blobs/`,
+     * attachments, voice recordings, wallpapers, and logs with 2-pass random+zero overwrite,
+     * permanently deletes the hardware AES-256-GCM StrongBox/TEE master key from `AndroidKeyStore`,
+     * clears all preferences, and re-bootstraps a brand-new blank identity ready for fresh onboarding.
+     */
+    fun executeSelfDestructWipe(reason: String = "manual") {
+        if (!_isWiping.compareAndSet(false, true)) return
+        scope.launch {
+            var rawKey: ByteArray? = null
+            try {
+                // 1. Kill active calls, playback, foreground services & notifications
+                hangupImmediate()
+                voicePlayer.stop()
+                ScytaleCallService.stopCallService(appContext)
+                ScytaleReachabilityService.stop(appContext)
+                messageNotifier.cancelAll()
+
+                // 2. Gracefully shut down live Iroh endpoint & release SQLCipher file descriptors
+                val prevEngine = engine
+                engine = null
+                runCatching { prevEngine?.shutdown() }
+
+                // 3. Clear in-memory caches and UI state immediately
+                synchronized(attachmentCache) { attachmentCache.clear() }
+                activeDownloads.clear()
+                _fileTransferProgress.value = emptyMap()
+                _contacts.value = emptyList()
+                _groups.value = emptyList()
+                _chatSummaries.value = emptyMap()
+                _chatMessagesByPeer.value = emptyMap()
+                _groupMessagesById.value = emptyMap()
+                _callHistory.value = emptyList()
+                _networkProfiles.value = emptyList()
+                _activeProfile.value = null
+                _relayStatuses.value = emptyList()
+                _localIdentity.value = null
+                _identityAlert.value = null
+                _alwaysReachable.value = false
+                _onboardingComplete.value = false
+                _isAppLocked.value = false
+                activeChatPeerId = null
+                activeGroupId = null
+
+                // 4. Forensically shred disk files and destroy hardware AndroidKeyStore KEK
+                performDiskAndKeystoreWipeLocked()
+
+                // 5. Re-initialize a brand-new empty cryptographic identity & vault
+                rawKey = keystoreVault.getOrCreateVaultKey()
+                val dbFile = File(appContext.filesDir, VAULT_FILENAME)
+                val fresh = ScytaleEngine.open(
+                    dbPath = dbFile.absolutePath,
+                    vaultKey = rawKey,
+                    defaultDisplayName = android.os.Build.MODEL ?: "Scytale Android"
+                )
+                fresh.setEventListener(this@ScytaleRepository)
+                engine = fresh
+                refreshAllStateLocked(fresh)
+                _initialized.value = true
+                _initError.value = null
+                _statusBanner.value = when (reason) {
+                    "failed_attempts" -> "Self-destruct completed after failed unlock limit"
+                    "inactivity" -> "Self-destruct completed after inactivity limit"
+                    else -> "Self-destruct wipe completed — all keys and data destroyed"
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Self-destruct wipe encountered an error", t)
+                _initError.value = t.message ?: "Wipe finished with restart required"
+            } finally {
+                rawKey?.let { Arrays.fill(it, 0.toByte()) }
+                _isWiping.value = false
+            }
+        }
+    }
+
+    private suspend fun performDiskAndKeystoreWipeLocked() {
+        val filesDir = appContext.filesDir
+        val cacheDir = appContext.cacheDir
+        listOf(
+            File(filesDir, VAULT_FILENAME),
+            File(filesDir, "$VAULT_FILENAME-wal"),
+            File(filesDir, "$VAULT_FILENAME-shm"),
+            File(filesDir, "$VAULT_FILENAME-journal"),
+        ).forEach { ScytaleSelfDestruct.secureOverwriteAndDelete(it) }
+
+        ScytaleSelfDestruct.wipeDirectoryContents(File(filesDir, "e2ee_blobs"))
+        ScytaleSelfDestruct.wipeDirectoryContents(File(cacheDir, "attachments"))
+        ScytaleSelfDestruct.wipeDirectoryContents(File(cacheDir, "staging"))
+        ScytaleSelfDestruct.wipeDirectoryContents(File(cacheDir, "voice_rec"))
+        ScytaleSelfDestruct.wipeDirectoryContents(File(cacheDir, "voice_play"))
+        ScytaleSelfDestruct.wipeDirectoryContents(File(filesDir, "theme"))
+        ScytaleSelfDestruct.wipeDirectoryContents(File(filesDir, "logs"))
+
+        keystoreVault.destroyAllKeysAndMetadata()
+        themeStore.resetDefaults()
+        mediaStore.resetAndClear()
+        logStore.clearLogs()
+        securityStore.resetAfterWipe()
     }
 
     fun setActiveChatPeer(peerId: String?) {
         activeChatPeerId = peerId
-        if (peerId != null && appInForeground) {
+        if (peerId != null && appInForeground && !_isAppLocked.value) {
             markChatRead(peerId)
+        }
+    }
+
+    fun setActiveGroup(groupId: String?) {
+        activeGroupId = groupId
+        if (groupId != null && appInForeground && !_isAppLocked.value) {
+            markGroupRead(groupId)
+        }
+    }
+
+    private fun isOnUnmeteredWifi(): Boolean {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return false
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    private fun maybeAutoDownloadOffer(transferId: String?, status: String?, sizeBytes: Long?) {
+        if (transferId.isNullOrBlank() || status != "offered") return
+        val size = sizeBytes ?: return
+        val shouldPull = MediaPolicyEvaluator.shouldAutoDownload(
+            fileSizeBytes = size,
+            isUnmeteredWifi = isOnUnmeteredWifi(),
+            config = mediaStore.config.value,
+        )
+        if (shouldPull) {
+            downloadFileTransfer(transferId)
         }
     }
 
     override fun onChatMessageReceived(message: FfiChatMessage) {
         ScytaleLog.i(TAG, "Received E2EE chat msg ${message.messageId.take(8)} from ${message.peerId.take(10)}")
         upsertLocalChatMessage(message)
+        if (!message.outgoing) {
+            maybeAutoDownloadOffer(
+                transferId = message.fileTransferId,
+                status = message.fileTransferStatus,
+                sizeBytes = message.attachmentSize?.toLong(),
+            )
+        }
         scope.launch {
             refreshChatSummaries()
             if (!message.outgoing) {
-                if (ChatNotificationFormat.shouldNotify(appInForeground, activeChatPeerId, message.peerId)) {
+                val notify = _isAppLocked.value ||
+                    ChatNotificationFormat.shouldNotify(appInForeground, activeChatPeerId, message.peerId)
+                if (notify) {
                     val senderAlias = _contacts.value
                         .firstOrNull { it.peerId == message.peerId }
                         ?.alias
@@ -769,6 +1057,90 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         _chatMessagesByPeer.value = _chatMessagesByPeer.value + (peerId to updated)
     }
 
+    override fun onGroupUpdated(group: FfiGroupChat) {
+        upsertLocalGroup(group)
+    }
+
+    override fun onGroupMessageReceived(message: FfiGroupMessage) {
+        ScytaleLog.i(TAG, "Received E2EE group msg ${message.messageId.take(8)} in ${message.groupId.take(10)}")
+        upsertLocalGroupMessage(message)
+        if (!message.outgoing) {
+            maybeAutoDownloadOffer(
+                transferId = message.fileTransferId,
+                status = message.fileTransferStatus,
+                sizeBytes = message.attachmentSize?.toLong(),
+            )
+        }
+        scope.launch {
+            refreshGroups()
+            if (!message.outgoing) {
+                val notify = _isAppLocked.value ||
+                    ChatNotificationFormat.shouldNotify(appInForeground, activeGroupId, message.groupId)
+                if (notify) {
+                    val groupName = _groups.value
+                        .firstOrNull { it.groupId == message.groupId }
+                        ?.name
+                        ?: "Encrypted Group"
+                    messageNotifier.notifyIncomingGroupMessage(
+                        groupId = message.groupId,
+                        groupName = groupName,
+                        message = message,
+                    )
+                } else {
+                    markGroupRead(message.groupId)
+                }
+            }
+        }
+    }
+
+    override fun onGroupDeliveryUpdated(
+        groupId: String,
+        messageId: String,
+        state: FfiChatDeliveryState,
+    ) {
+        val current = _groupMessagesById.value[groupId] ?: return
+        val updated = current.map { m ->
+            if (m.messageId == messageId) m.copy(deliveryState = state) else m
+        }
+        _groupMessagesById.value = _groupMessagesById.value + (groupId to updated)
+    }
+
+    override fun onFileTransferProgress(progress: FfiFileTransferProgress) {
+        _fileTransferProgress.value = _fileTransferProgress.value + (progress.transferId to progress)
+        val gid = progress.groupId
+        if (!gid.isNullOrBlank()) {
+            val current = _groupMessagesById.value[gid]
+            if (current != null) {
+                val updated = current.map { m ->
+                    if (m.messageId == progress.messageId) {
+                        m.copy(fileTransferStatus = progress.status)
+                    } else {
+                        m
+                    }
+                }
+                _groupMessagesById.value = _groupMessagesById.value + (gid to updated)
+            }
+        } else {
+            val current = _chatMessagesByPeer.value[progress.peerId]
+            if (current != null) {
+                val updated = current.map { m ->
+                    if (m.messageId == progress.messageId) {
+                        m.copy(fileTransferStatus = progress.status)
+                    } else {
+                        m
+                    }
+                }
+                _chatMessagesByPeer.value = _chatMessagesByPeer.value + (progress.peerId to updated)
+            }
+        }
+    }
+
+    override fun onPeerMediaPreferenceChanged(peerId: String, preferredPhotoQuality: UInt) {
+        _contacts.value = _contacts.value.map { c ->
+            if (c.peerId == peerId) c.copy(preferredPhotoQuality = preferredPhotoQuality) else c
+        }
+    }
+
     override fun onLogRecord(record: FfiLogRecord) {
         logStore.record(
             level = record.level.toLocal(),
@@ -787,7 +1159,7 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         }
     }
 
-    // ---- End-to-End Encrypted P2P Chat ----
+    // ---- End-to-End Encrypted 1:1 P2P Chat & Voice Notes ----
 
     fun loadChatMessages(peerId: String) {
         scope.launch {
@@ -821,18 +1193,21 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         fileName: String,
         mimeType: String,
         data: ByteArray,
+        voiceDurationMs: Int? = null,
     ) {
         if (data.isEmpty()) return
         scope.launch {
             val eng = engine ?: return@launch
             runCatching {
-                val sent = eng.sendChatAttachment(peerId, caption.trim(), fileName, mimeType, data)
+                val durUInt = voiceDurationMs?.takeIf { it > 0 }?.toUInt()
+                val sent = eng.sendChatAttachment(peerId, caption.trim(), fileName, mimeType, data, durUInt)
                 synchronized(attachmentCache) {
                     attachmentCache[sent.messageId] = FfiChatAttachment(
                         messageId = sent.messageId,
                         fileName = fileName,
                         mimeType = mimeType,
                         sizeBytes = data.size.toULong(),
+                        voiceDurationMs = durUInt,
                         data = data,
                     )
                 }
@@ -841,6 +1216,42 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
             }.onFailure { err ->
                 ScytaleLog.e(TAG, "sendChatAttachment failed", err)
                 _statusBanner.value = err.message ?: "Failed to send attachment"
+            }
+        }
+    }
+
+    fun sendChatFileFromPath(
+        peerId: String,
+        caption: String,
+        fileName: String,
+        mimeType: String,
+        stagedFilePath: String,
+        previewJpeg: ByteArray? = null,
+        voiceDurationMs: Int? = null,
+        forceChunked: Boolean = false,
+    ) {
+        scope.launch {
+            val eng = engine ?: return@launch
+            val stagedFile = File(stagedFilePath)
+            try {
+                val durUInt = voiceDurationMs?.takeIf { it > 0 }?.toUInt()
+                val sent = eng.sendChatFileFromPath(
+                    peerId = peerId,
+                    captionUtf8 = caption.trim(),
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    sourcePath = stagedFilePath,
+                    voiceDurationMs = durUInt,
+                    previewJpeg = previewJpeg,
+                    forceChunked = forceChunked,
+                )
+                upsertLocalChatMessage(sent)
+                refreshChatSummaries()
+            } catch (err: Throwable) {
+                ScytaleLog.e(TAG, "sendChatFileFromPath failed", err)
+                _statusBanner.value = err.message ?: "Failed to send encrypted file"
+            } finally {
+                runCatching { ScytaleSelfDestruct.secureOverwriteAndDelete(stagedFile) }
             }
         }
     }
@@ -858,20 +1269,45 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
     }
 
     suspend fun exportAttachmentToShareUri(messageId: String): Result<Pair<Uri, String>> =
+        exportMessageAttachmentStreaming(messageId, isGroup = false)
+
+    fun downloadFileTransfer(transferId: String) {
+        if (!activeDownloads.add(transferId)) return
+        scope.launch {
+            val eng = engine
+            if (eng == null) {
+                activeDownloads.remove(transferId)
+                return@launch
+            }
+            try {
+                eng.downloadFileTransfer(transferId)
+            } catch (err: Throwable) {
+                ScytaleLog.w(TAG, "downloadFileTransfer($transferId) failed: ${err.message}")
+                _statusBanner.value = err.message ?: "Download failed — tap to retry when sender is online"
+            } finally {
+                activeDownloads.remove(transferId)
+            }
+        }
+    }
+
+    suspend fun saveAttachmentToDevice(messageId: String, isGroup: Boolean): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val att = loadChatAttachment(messageId)
-                    ?: error("Attachment not found in encrypted vault")
-                val safeName = ChatAttachmentHelpers.sanitizeFileName(att.fileName)
-                val cacheDir = File(appContext.cacheDir, "attachments").apply { mkdirs() }
-                val outFile = File(cacheDir, "${messageId.take(8)}_$safeName")
-                FileOutputStream(outFile).use { fos -> fos.write(att.data) }
-                val contentUri = FileProvider.getUriForFile(
-                    appContext,
-                    "${appContext.packageName}.fileprovider",
-                    outFile
-                )
-                contentUri to att.mimeType
+                val eng = engine ?: error("Engine not initialized")
+                val cacheDir = File(appContext.cacheDir, "staging").apply { mkdirs() }
+                val tmpFile = File(cacheDir, "save_${messageId.take(10)}_${System.nanoTime()}.tmp")
+                try {
+                    val meta = eng.decryptMessageAttachmentToFile(messageId, isGroup, tmpFile.absolutePath)
+                    val safeName = ChatAttachmentHelpers.sanitizeFileName(meta.fileName)
+                    val isImage = ChatAttachmentHelpers.isImageMime(meta.mimeType)
+                    val destLabel = writeDecryptedFileToPublicStorage(tmpFile, safeName, meta.mimeType, isImage)
+                    _statusBanner.value = "Saved to $destLabel"
+                    destLabel
+                } finally {
+                    runCatching { ScytaleSelfDestruct.secureOverwriteAndDelete(tmpFile) }
+                }
+            }.onFailure { err ->
+                _statusBanner.value = err.message ?: "Failed to save file to device"
             }
         }
 
@@ -900,6 +1336,278 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         }
     }
 
+    // ---- Serverless E2EE Group Chat ----
+
+    fun createGroup(name: String, memberPeerIds: List<String>, onCreated: (FfiGroupChat) -> Unit = {}) {
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                val group = eng.createGroup(name.trim(), memberPeerIds)
+                upsertLocalGroup(group)
+                withContext(Dispatchers.Main) { onCreated(group) }
+            }.onFailure { err ->
+                ScytaleLog.e(TAG, "createGroup failed", err)
+                _statusBanner.value = err.message ?: "Failed to create group"
+            }
+        }
+    }
+
+    fun renameGroup(groupId: String, newName: String) {
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                val updated = eng.renameGroup(groupId, newName.trim())
+                upsertLocalGroup(updated)
+                _statusBanner.value = "Group renamed to ${updated.name}"
+            }.onFailure { err ->
+                _statusBanner.value = err.message ?: "Failed to rename group"
+            }
+        }
+    }
+
+    fun addGroupMember(groupId: String, peerId: String) {
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                val updated = eng.addGroupMember(groupId, peerId)
+                upsertLocalGroup(updated)
+                _statusBanner.value = "Member added to ${updated.name}"
+            }.onFailure { err ->
+                _statusBanner.value = err.message ?: "Failed to add member"
+            }
+        }
+    }
+
+    fun leaveGroup(groupId: String, onLeft: () -> Unit = {}) {
+        messageNotifier.cancelForGroup(groupId)
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                eng.leaveGroup(groupId)
+                _groups.value = _groups.value.filterNot { it.groupId == groupId }
+                _groupMessagesById.value = _groupMessagesById.value - groupId
+                withContext(Dispatchers.Main) { onLeft() }
+                _statusBanner.value = "Left encrypted group"
+            }.onFailure { err ->
+                _statusBanner.value = err.message ?: "Failed to leave group"
+            }
+        }
+    }
+
+    fun loadGroupMessages(groupId: String) {
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                val list = eng.listGroupMessages(groupId, 200u)
+                _groupMessagesById.value = _groupMessagesById.value + (groupId to list)
+            }.onFailure { ScytaleLog.w(TAG, "listGroupMessages failed: ${it.message}") }
+        }
+    }
+
+    fun sendGroupMessage(groupId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                val sent = eng.sendGroupMessage(groupId, trimmed)
+                upsertLocalGroupMessage(sent)
+                refreshGroups()
+            }.onFailure { err ->
+                ScytaleLog.e(TAG, "sendGroupMessage failed", err)
+                _statusBanner.value = err.message ?: "Failed to send group message"
+            }
+        }
+    }
+
+    fun sendGroupAttachment(
+        groupId: String,
+        caption: String,
+        fileName: String,
+        mimeType: String,
+        data: ByteArray,
+        voiceDurationMs: Int? = null,
+    ) {
+        if (data.isEmpty()) return
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                val durUInt = voiceDurationMs?.takeIf { it > 0 }?.toUInt()
+                val sent = eng.sendGroupAttachment(groupId, caption.trim(), fileName, mimeType, data, durUInt)
+                synchronized(attachmentCache) {
+                    attachmentCache[sent.messageId] = FfiChatAttachment(
+                        messageId = sent.messageId,
+                        fileName = fileName,
+                        mimeType = mimeType,
+                        sizeBytes = data.size.toULong(),
+                        voiceDurationMs = durUInt,
+                        data = data,
+                    )
+                }
+                upsertLocalGroupMessage(sent)
+                refreshGroups()
+            }.onFailure { err ->
+                ScytaleLog.e(TAG, "sendGroupAttachment failed", err)
+                _statusBanner.value = err.message ?: "Failed to send group attachment"
+            }
+        }
+    }
+
+    fun sendGroupFileFromPath(
+        groupId: String,
+        caption: String,
+        fileName: String,
+        mimeType: String,
+        stagedFilePath: String,
+        previewJpeg: ByteArray? = null,
+        voiceDurationMs: Int? = null,
+        forceChunked: Boolean = false,
+    ) {
+        scope.launch {
+            val eng = engine ?: return@launch
+            val stagedFile = File(stagedFilePath)
+            try {
+                val durUInt = voiceDurationMs?.takeIf { it > 0 }?.toUInt()
+                val sent = eng.sendGroupFileFromPath(
+                    groupId = groupId,
+                    captionUtf8 = caption.trim(),
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    sourcePath = stagedFilePath,
+                    voiceDurationMs = durUInt,
+                    previewJpeg = previewJpeg,
+                    forceChunked = forceChunked,
+                )
+                upsertLocalGroupMessage(sent)
+                refreshGroups()
+            } catch (err: Throwable) {
+                ScytaleLog.e(TAG, "sendGroupFileFromPath failed", err)
+                _statusBanner.value = err.message ?: "Failed to send encrypted group file"
+            } finally {
+                runCatching { ScytaleSelfDestruct.secureOverwriteAndDelete(stagedFile) }
+            }
+        }
+    }
+
+    suspend fun loadGroupAttachment(messageId: String): FfiChatAttachment? = withContext(Dispatchers.IO) {
+        synchronized(attachmentCache) {
+            attachmentCache[messageId]?.let { return@withContext it }
+        }
+        val eng = engine ?: return@withContext null
+        val loaded = runCatching { eng.getGroupAttachment(messageId) }.getOrNull() ?: return@withContext null
+        synchronized(attachmentCache) {
+            attachmentCache[messageId] = loaded
+        }
+        loaded
+    }
+
+    suspend fun exportGroupAttachmentToShareUri(messageId: String): Result<Pair<Uri, String>> =
+        exportMessageAttachmentStreaming(messageId, isGroup = true)
+
+    fun retryGroupMessage(groupId: String, messageId: String) {
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                val updated = eng.retryGroupMessage(messageId)
+                upsertLocalGroupMessage(updated)
+                refreshGroups()
+            }.onFailure { err ->
+                ScytaleLog.e(TAG, "retryGroupMessage failed", err)
+                _statusBanner.value = err.message ?: "Group retry failed"
+            }
+        }
+    }
+
+    fun markGroupRead(groupId: String) {
+        messageNotifier.cancelForGroup(groupId)
+        scope.launch {
+            val eng = engine ?: return@launch
+            runCatching {
+                eng.markGroupRead(groupId)
+                refreshGroups()
+            }
+        }
+    }
+
+    private suspend fun exportMessageAttachmentStreaming(
+        messageId: String,
+        isGroup: Boolean,
+    ): Result<Pair<Uri, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val eng = engine ?: error("Engine not initialized")
+            val cacheDir = File(appContext.cacheDir, "attachments").apply { mkdirs() }
+            val tempOut = File(cacheDir, "${messageId.take(8)}_export.tmp")
+            val meta = eng.decryptMessageAttachmentToFile(messageId, isGroup, tempOut.absolutePath)
+            val safeName = ChatAttachmentHelpers.sanitizeFileName(meta.fileName)
+            val finalFile = File(cacheDir, "${messageId.take(8)}_$safeName")
+            if (finalFile.exists()) finalFile.delete()
+            if (!tempOut.renameTo(finalFile)) {
+                FileInputStream(tempOut).use { input ->
+                    FileOutputStream(finalFile).use { output -> input.copyTo(output, 64 * 1024) }
+                }
+                ScytaleSelfDestruct.secureOverwriteAndDelete(tempOut)
+            }
+            val contentUri = FileProvider.getUriForFile(
+                appContext,
+                "${appContext.packageName}.fileprovider",
+                finalFile
+            )
+            contentUri to meta.mimeType
+        }
+    }
+
+    private fun writeDecryptedFileToPublicStorage(
+        sourceFile: File,
+        fileName: String,
+        mimeType: String,
+        isImage: Boolean,
+    ): String {
+        val resolver = appContext.contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = if (isImage) {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            }
+            val relDir = if (isImage) {
+                "${Environment.DIRECTORY_PICTURES}/Scytale"
+            } else {
+                "${Environment.DIRECTORY_DOWNLOADS}/Scytale"
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(collection, values)
+                ?: error("Unable to create MediaStore destination")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(sourceFile).use { inp -> inp.copyTo(out, 64 * 1024) }
+                } ?: error("Unable to open MediaStore output stream")
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (t: Throwable) {
+                resolver.delete(uri, null, null)
+                throw t
+            }
+            return "$relDir/$fileName"
+        } else {
+            @Suppress("DEPRECATION")
+            val baseDir = appContext.getExternalFilesDir(
+                if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+            ) ?: appContext.filesDir
+            val scytaleDir = File(baseDir, "Scytale").apply { mkdirs() }
+            val dest = File(scytaleDir, fileName)
+            FileInputStream(sourceFile).use { inp ->
+                FileOutputStream(dest).use { out -> inp.copyTo(out, 64 * 1024) }
+            }
+            return dest.absolutePath
+        }
+    }
+
     private fun upsertLocalChatMessage(msg: FfiChatMessage) {
         val existing = _chatMessagesByPeer.value[msg.peerId].orEmpty()
         val idx = existing.indexOfFirst { it.messageId == msg.messageId }
@@ -911,10 +1619,33 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
         _chatMessagesByPeer.value = _chatMessagesByPeer.value + (msg.peerId to next)
     }
 
+    private fun upsertLocalGroup(group: FfiGroupChat) {
+        val next = (_groups.value.filterNot { it.groupId == group.groupId } + group)
+            .sortedByDescending { maxOf(it.lastMessageAtMs, it.updatedAtMs) }
+        _groups.value = next
+    }
+
+    private fun upsertLocalGroupMessage(msg: FfiGroupMessage) {
+        val existing = _groupMessagesById.value[msg.groupId].orEmpty()
+        val idx = existing.indexOfFirst { it.messageId == msg.messageId }
+        val next = if (idx >= 0) {
+            existing.toMutableList().apply { set(idx, msg) }
+        } else {
+            existing + msg
+        }
+        _groupMessagesById.value = _groupMessagesById.value + (msg.groupId to next)
+    }
+
     private fun refreshChatSummaries() {
         runCatching {
             val list = engine?.listChatSummaries().orEmpty()
             _chatSummaries.value = list.associateBy { it.peerId }
+        }
+    }
+
+    private fun refreshGroups() {
+        runCatching {
+            engine?.listGroups()?.let { _groups.value = it }
         }
     }
 
@@ -935,6 +1666,7 @@ class ScytaleRepository(private val appContext: Context) : ScytaleEventListener 
     private fun refreshAllStateLocked(eng: ScytaleEngine) {
         _localIdentity.value = eng.getLocalIdentity()
         _contacts.value = eng.listContacts()
+        _groups.value = runCatching { eng.listGroups() }.getOrDefault(emptyList())
         _callHistory.value = eng.listCallHistory(50u)
         _networkProfiles.value = eng.listNetworkProfiles()
         _activeProfile.value = eng.getActiveNetworkProfile()

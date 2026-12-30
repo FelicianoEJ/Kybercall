@@ -89,6 +89,23 @@ class AndroidKeystoreVault(private val context: Context) {
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
     }
 
+    /**
+     * Permanently destroys the hardware-backed StrongBox / TEE AES-256-GCM master KEK from
+     * `AndroidKeyStore` and clears the wrapped SQLCipher bootstrap DataStore metadata.
+     * After this call, any previous SQLCipher ciphertext is cryptographically unrecoverable.
+     */
+    suspend fun destroyAllKeysAndMetadata() {
+        runCatching {
+            val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            if (keyStore.containsAlias(MASTER_KEY_ALIAS)) {
+                keyStore.deleteEntry(MASTER_KEY_ALIAS)
+            }
+        }
+        runCatching {
+            context.scytaleSecurityDataStore.edit { it.clear() }
+        }
+    }
+
     private fun getOrCreateKeystoreSecretKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = keyStore.getKey(MASTER_KEY_ALIAS, null) as? SecretKey

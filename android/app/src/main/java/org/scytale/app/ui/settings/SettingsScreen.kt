@@ -10,10 +10,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
@@ -38,6 +42,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import org.scytale.app.logging.ScytaleLogConfig
+import org.scytale.app.media.MediaPolicyEvaluator
+import org.scytale.app.media.ScytaleMediaConfig
+import org.scytale.app.security.ScytaleSecurityConfig
+import org.scytale.app.security.SecurityPolicyEvaluator
 import org.scytale.app.ui.theme.ScytaleGlassCard
 import org.scytale.app.ui.theme.ScytaleThemeConfig
 import org.scytale.app.ui.theme.scytaleGlassTopBarColors
@@ -51,6 +59,8 @@ fun SettingsScreen(
     localIdentity: FfiLocalIdentity?,
     activeProfile: FfiNetworkProfile?,
     themeConfig: ScytaleThemeConfig,
+    securityConfig: ScytaleSecurityConfig,
+    mediaConfig: ScytaleMediaConfig,
     alwaysReachable: Boolean,
     strongBoxSupported: Boolean,
     rustVersion: String,
@@ -58,6 +68,9 @@ fun SettingsScreen(
     logDiskSizeBytes: Long,
     onUpdateDisplayName: (String) -> Unit,
     onToggleAlwaysReachable: (Boolean) -> Unit,
+    onOpenSecuritySettings: () -> Unit,
+    onOpenStorageMedia: () -> Unit,
+    onOpenGuides: () -> Unit,
     onOpenAppearance: () -> Unit,
     onOpenNetworkConnections: () -> Unit,
     onOpenDeveloperLogs: () -> Unit,
@@ -92,6 +105,105 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // How-To Guides (Everyday & Technical)
+            ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = cs.primary)
+                        Text("How-To Guides & Setup Help", style = MaterialTheme.typography.titleMedium, color = cs.primary)
+                    }
+                    Text(
+                        text = "Step-by-step Everyday Guide (plain English) and Technical Deep-Dive covering relays, groups, voice notes, files, biometrics, and self-destruct.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onOpenGuides,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
+                        Text("  Open In-App Guides")
+                    }
+                }
+            }
+
+            // Security, Biometrics & Self-Destruct
+            ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Security, contentDescription = null, tint = cs.primary)
+                        Text("Security, Biometrics & Self-Destruct", style = MaterialTheme.typography.titleMedium, color = cs.primary)
+                    }
+                    val lockSummary = buildString {
+                        append(
+                            if (securityConfig.biometricLockEnabled) {
+                                "Biometric Lock ON (${SecurityPolicyEvaluator.formatAutoLockLabel(securityConfig.autoLockTimeoutSeconds)})"
+                            } else {
+                                "Biometric Lock OFF"
+                            }
+                        )
+                        if (securityConfig.blockScreenshots) append(" · Screenshots Blocked")
+                        if (securityConfig.maxFailedUnlocksBeforeWipe > 0) {
+                            append(" · Wipe after ${securityConfig.maxFailedUnlocksBeforeWipe} tries")
+                        }
+                        if (securityConfig.inactivityWipeDays > 0) {
+                            append(" · ${securityConfig.inactivityWipeDays}d auto-wipe")
+                        }
+                    }
+                    Text(
+                        text = lockSummary,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = onOpenSecuritySettings,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Fingerprint, contentDescription = null)
+                        Text("  Biometric Lock & Self-Destruct Wipe")
+                    }
+                }
+            }
+
+            // Storage, Files & Media Quality
+            ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Storage, contentDescription = null, tint = cs.primary)
+                        Text("Storage, Files & Media Quality", style = MaterialTheme.typography.titleMedium, color = cs.primary)
+                    }
+                    val mediaSummary = buildString {
+                        append("Photos: ${mediaConfig.photoSendQuality.shortLabel}")
+                        append(if (mediaConfig.stripExifMetadata) " · EXIF Stripped" else " · Keep EXIF")
+                        append(" · Wi-Fi Auto-DL: ${MediaPolicyEvaluator.formatAutoDownloadLabel(mediaConfig.autoDownloadWifiMb)}")
+                        if (mediaConfig.incomingPreference.wireCode != 0) {
+                            append(" · Hint: ${mediaConfig.incomingPreference.shortLabel}")
+                        }
+                    }
+                    Text(
+                        text = mediaSummary,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = onOpenStorageMedia,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Storage, contentDescription = null)
+                        Text("  Photo Quality, Chunked Files & Vault Cache")
+                    }
+                }
+            }
+
             // Appearance, Glass UI & Wallpapers
             ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -112,7 +224,7 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = cs.onSurfaceVariant
                     )
-                    Button(
+                    OutlinedButton(
                         onClick = onOpenAppearance,
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -176,7 +288,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text("Always-Reachable Mode (No FCM)", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                text = "Maintains an ongoing foreground listener for background serverless calls.",
+                                text = "Maintains an ongoing foreground listener for background serverless calls & messages.",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = cs.onSurfaceVariant
                             )

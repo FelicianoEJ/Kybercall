@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
@@ -21,8 +22,9 @@ import org.scytale.app.ui.call.IncomingCallActivity
 
 /**
  * Typed Foreground Service (`phoneCall|microphone|camera`) presenting Android 12+
- * [NotificationCompat.CallStyle] incoming and ongoing call notifications, and wiring
- * notification Answer/Decline/Hangup actions directly to Scytale's hardened teardown path.
+ * [NotificationCompat.CallStyle] incoming and ongoing call notifications, holding a CPU
+ * `PARTIAL_WAKE_LOCK` during active calls so QUIC/Opus/video pipelines never stall in Doze,
+ * and wiring notification Answer/Decline/Hangup actions directly to Scytale's hardened teardown path.
  */
 class ScytaleCallService : Service() {
 
@@ -30,6 +32,8 @@ class ScytaleCallService : Service() {
         private const val CHANNEL_INCOMING = "scytale_incoming_calls"
         private const val CHANNEL_ONGOING = "scytale_ongoing_calls"
         private const val NOTIFICATION_ID = 4101
+        private const val CALL_WAKELOCK_TAG = "Scytale:ActiveCallCpu"
+        private const val CALL_WAKELOCK_MAX_MS = 4L * 60L * 60L * 1_000L
 
         const val ACTION_INCOMING_CALL = "org.scytale.app.action.CALL_INCOMING"
         const val ACTION_ONGOING_CALL = "org.scytale.app.action.CALL_ONGOING"
@@ -91,7 +95,36 @@ class ScytaleCallService : Service() {
         }
     }
 
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        releaseCpuWakeLock()
+        super.onDestroy()
+    }
+
+    private fun acquireCpuWakeLock() {
+        runCatching {
+            val current = cpuWakeLock
+            if (current != null && current.isHeld) return
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, CALL_WAKELOCK_TAG).apply {
+                setReferenceCounted(false)
+                acquire(CALL_WAKELOCK_MAX_MS)
+            }
+            cpuWakeLock = wl
+        }
+    }
+
+    private fun releaseCpuWakeLock() {
+        runCatching {
+            cpuWakeLock?.let { wl ->
+                if (wl.isHeld) wl.release()
+            }
+            cpuWakeLock = null
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: return START_NOT_STICKY
@@ -102,23 +135,27 @@ class ScytaleCallService : Service() {
 
         when (action) {
             ACTION_STOP_SERVICE -> {
+                releaseCpuWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
 
             ACTION_DECLINE_CALL -> {
+                releaseCpuWakeLock()
                 app?.repository?.declineIncomingCall(callId)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
 
             ACTION_HANGUP_CALL -> {
+                releaseCpuWakeLock()
                 app?.repository?.hangupImmediate(callId)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
 
             ACTION_ANSWER_CALL -> {
+                acquireCpuWakeLock()
                 app?.repository?.acceptIncomingCall(callId, withVideo)
                 postOngoingNotification(callId, peerAlias, withVideo)
                 val openMain = Intent(this, MainActivity::class.java).apply {
@@ -128,10 +165,12 @@ class ScytaleCallService : Service() {
             }
 
             ACTION_INCOMING_CALL -> {
+                acquireCpuWakeLock()
                 postIncomingNotification(callId, peerAlias, withVideo)
             }
 
             ACTION_ONGOING_CALL -> {
+                acquireCpuWakeLock()
                 postOngoingNotification(callId, peerAlias, withVideo)
             }
         }

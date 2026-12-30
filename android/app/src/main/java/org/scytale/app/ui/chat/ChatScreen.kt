@@ -1,12 +1,10 @@
 package org.scytale.app.ui.chat
 
-import android.content.Context
+import android.Manifest
 import android.content.Intent
-import android.graphics.Bitmap
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,10 +51,11 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
@@ -70,7 +69,9 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,9 +90,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.scytale.app.media.MediaPolicyEvaluator
+import org.scytale.app.media.PhotoSendQuality
+import org.scytale.app.media.ScytaleMediaConfig
+import org.scytale.app.media.VoiceNotePlayer
+import org.scytale.app.media.VoiceNoteRecorder
+import org.scytale.app.media.VoicePlaybackState
 import org.scytale.app.ui.theme.ScytaleAmber
 import org.scytale.app.ui.theme.ScytaleCrimson
 import org.scytale.app.ui.theme.scytaleGlass
@@ -100,21 +108,13 @@ import uniffi.scytale_ffi.FfiChatAttachment
 import uniffi.scytale_ffi.FfiChatDeliveryState
 import uniffi.scytale_ffi.FfiChatMessage
 import uniffi.scytale_ffi.FfiContactInfo
+import uniffi.scytale_ffi.FfiFileTransferProgress
 import uniffi.scytale_ffi.FfiTrustState
-import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.max
 
-private data class StagedAttachment(
-    val fileName: String,
-    val mimeType: String,
-    val bytes: ByteArray,
-    val previewBitmap: ImageBitmap?,
-)
-
-private data class LightboxPhoto(
+internal data class LightboxPhoto(
     val messageId: String,
     val fileName: String,
     val sizeBytes: Long,
@@ -125,21 +125,26 @@ private data class LightboxPhoto(
  * End-to-End Encrypted 1:1 Peer-to-Peer Messaging Screen backed by Signal Protocol
  * PQXDH + Double Ratchet over Iroh QUIC and local SQLCipher persistence.
  *
- * Uses edge-to-edge single-pass `WindowInsets.navigationBars.union(WindowInsets.ime)` padding
- * and `LazyColumn(reverseLayout = true)` so the TopAppBar stays pinned at top and the latest
- * message stays anchored right above the composer without jumping or creating an IME gap.
+ * Supports encrypted text, configurable-quality photos (Standard/HD/Original + EXIF stripping),
+ * chunked E2EE files up to 100 MB over `/scytale/file/1`, and asynchronous AAC voice notes.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     contact: FfiContactInfo,
     messages: List<FfiChatMessage>,
+    mediaConfig: ScytaleMediaConfig,
+    fileTransferProgress: Map<String, FfiFileTransferProgress>,
+    voicePlayer: VoiceNotePlayer,
     onLoadMessages: () -> Unit,
     onMarkRead: () -> Unit,
     onSendMessage: (String) -> Unit,
-    onSendAttachment: (caption: String, fileName: String, mimeType: String, bytes: ByteArray) -> Unit,
+    onSendAttachment: (caption: String, fileName: String, mimeType: String, bytes: ByteArray, voiceDurationMs: Int?) -> Unit,
+    onSendFileFromPath: (caption: String, fileName: String, mimeType: String, stagedFilePath: String, previewJpeg: ByteArray?) -> Unit,
+    onDownloadFileTransfer: (transferId: String) -> Unit,
     onLoadAttachment: suspend (messageId: String) -> FfiChatAttachment?,
     onExportAttachment: suspend (messageId: String) -> Result<Pair<Uri, String>>,
+    onSaveAttachmentToDevice: suspend (messageId: String) -> Result<String>,
     onRetryMessage: (messageId: String) -> Unit,
     onVoiceCall: () -> Unit,
     onVideoCall: () -> Unit,
@@ -156,6 +161,45 @@ fun ChatScreen(
     var preparingAttachment by remember { mutableStateOf(false) }
     var stagedAttachment by remember { mutableStateOf<StagedAttachment?>(null) }
     var lightboxPhoto by remember { mutableStateOf<LightboxPhoto?>(null) }
+
+    val voiceRecorder = remember { VoiceNoteRecorder(context) }
+    val isRecordingVoice by voiceRecorder.isRecording.collectAsState()
+    val recordingElapsedMs by voiceRecorder.elapsedMs.collectAsState()
+    val recordingAmplitudes by voiceRecorder.amplitudes.collectAsState()
+    val playbackState by voicePlayer.state.collectAsState()
+
+    DisposableEffect(Unit) {
+        onDispose {
+            voiceRecorder.cancel()
+            voicePlayer.stop()
+            stagedAttachment?.cleanupTempFile()
+        }
+    }
+
+    fun finishAndSendVoiceNote() {
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { voiceRecorder.stopAndRead() }
+            res.onSuccess { note ->
+                onSendAttachment("", note.fileName, note.mimeType, note.bytes, note.durationMs)
+            }.onFailure { err ->
+                Toast.makeText(context, err.message ?: "Voice note discarded", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            voicePlayer.stop()
+            voiceRecorder.start(scope) { finishAndSendVoiceNote() }
+                .onFailure {
+                    Toast.makeText(context, it.message ?: "Microphone unavailable", Toast.LENGTH_SHORT).show()
+                }
+        } else {
+            Toast.makeText(context, "Microphone permission required for voice notes", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val reversedMessages = remember(messages) { messages.asReversed() }
     val newestMessageId = messages.lastOrNull()?.messageId
@@ -179,25 +223,46 @@ fun ChatScreen(
         }
     }
 
+    fun stagePhotoWithQuality(uri: Uri, quality: PhotoSendQuality, hintNote: String?) {
+        preparingAttachment = true
+        scope.launch {
+            val previous = stagedAttachment
+            val result = withContext(Dispatchers.IO) {
+                preparePhotoAttachment(
+                    context = context,
+                    uri = uri,
+                    quality = quality,
+                    stripExifMetadata = mediaConfig.stripExifMetadata,
+                    qualityHintNote = hintNote,
+                )
+            }
+            preparingAttachment = false
+            result
+                .onSuccess { next ->
+                    previous?.cleanupTempFile()
+                    stagedAttachment = next
+                }
+                .onFailure {
+                    Toast.makeText(
+                        context,
+                        it.message ?: "Unable to read selected photo",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+        }
+    }
+
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         showAttachTray = false
         if (uri != null) {
-            preparingAttachment = true
-            scope.launch {
-                val result = withContext(Dispatchers.IO) { preparePhotoAttachment(context, uri) }
-                preparingAttachment = false
-                result
-                    .onSuccess { stagedAttachment = it }
-                    .onFailure {
-                        Toast.makeText(
-                            context,
-                            it.message ?: "Unable to read selected photo",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-            }
+            val resolved = MediaPolicyEvaluator.resolveEffectivePhotoQuality(
+                localDefault = mediaConfig.photoSendQuality,
+                peerWireHint = contact.preferredPhotoQuality.toInt(),
+                respectPeerHint = mediaConfig.respectPeerQualityHint,
+            )
+            stagePhotoWithQuality(uri, resolved.quality, resolved.hintBanner)
         }
     }
 
@@ -208,10 +273,14 @@ fun ChatScreen(
         if (uri != null) {
             preparingAttachment = true
             scope.launch {
+                val previous = stagedAttachment
                 val result = withContext(Dispatchers.IO) { prepareDocumentAttachment(context, uri) }
                 preparingAttachment = false
                 result
-                    .onSuccess { stagedAttachment = it }
+                    .onSuccess { next ->
+                        previous?.cleanupTempFile()
+                        stagedAttachment = next
+                    }
                     .onFailure {
                         Toast.makeText(
                             context,
@@ -354,10 +423,15 @@ fun ChatScreen(
                     }
                 } else {
                     items(reversedMessages, key = { it.messageId }) { msg ->
+                        val liveTransfer = msg.fileTransferId?.let { fileTransferProgress[it] }
                         ChatMessageBubble(
                             message = msg,
                             timeText = timeFmt.format(Date(msg.sentAtMs)),
+                            liveTransferProgress = liveTransfer,
+                            playbackState = playbackState,
+                            voicePlayer = voicePlayer,
                             onLoadAttachment = onLoadAttachment,
+                            onDownloadTransfer = { tid -> onDownloadFileTransfer(tid) },
                             onOpenPhoto = { bmp ->
                                 lightboxPhoto = LightboxPhoto(
                                     messageId = msg.messageId,
@@ -367,6 +441,11 @@ fun ChatScreen(
                                 )
                             },
                             onOpenDocument = { openExternalAttachment(msg.messageId, shareOnly = false) },
+                            onSaveToDevice = {
+                                scope.launch {
+                                    onSaveAttachmentToDevice(msg.messageId)
+                                }
+                            },
                             onRetry = { onRetryMessage(msg.messageId) }
                         )
                     }
@@ -415,201 +494,190 @@ fun ChatScreen(
                     )
                     .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
             ) {
-                // Expandable Attachment Picker Tray (Photos & Documents)
-                AnimatedVisibility(
-                    visible = showAttachTray,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                if (isRecordingVoice) {
+                    VoiceRecordingBar(
+                        elapsedMs = recordingElapsedMs,
+                        amplitudes = recordingAmplitudes,
+                        onCancel = { voiceRecorder.cancel() },
+                        onStopAndSend = { finishAndSendVoiceNote() }
+                    )
+                } else {
+                    // Expandable Attachment Picker Tray (Photos & Documents)
+                    AnimatedVisibility(
+                        visible = showAttachTray,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            AttachmentPickerChip(
-                                icon = Icons.Default.Image,
-                                label = "Photo",
-                                tint = cs.primary,
-                                onClick = { photoPicker.launch("image/*") },
-                                modifier = Modifier.weight(1f)
-                            )
-                            AttachmentPickerChip(
-                                icon = Icons.Default.Description,
-                                label = "Document / File",
-                                tint = cs.secondary,
-                                onClick = { documentPicker.launch(arrayOf("*/*")) },
-                                modifier = Modifier.weight(1f)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                AttachmentPickerChip(
+                                    icon = Icons.Default.Image,
+                                    label = "Photo (${mediaConfig.photoSendQuality.shortLabel})",
+                                    tint = cs.primary,
+                                    onClick = { photoPicker.launch("image/*") },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                AttachmentPickerChip(
+                                    icon = Icons.Default.Description,
+                                    label = "Document / File",
+                                    tint = cs.secondary,
+                                    onClick = { documentPicker.launch(arrayOf("*/*")) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Text(
+                                text = "Encrypted photos (Standard/HD/Original), files up to 100 MB (chunked E2EE) & async voice notes",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurfaceVariant
                             )
                         }
-                        Text(
-                            text = "Encrypted photos & files up to 8 MB · Use keyboard emoji key for emojis",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = cs.onSurfaceVariant
+                    }
+
+                    // Staged attachment preview strip above input row (with 1-tap Standard/HD/Original override)
+                    val pending = stagedAttachment
+                    if (pending != null || preparingAttachment) {
+                        StagedAttachmentPreviewBar(
+                            preparing = preparingAttachment,
+                            pending = pending,
+                            onSelectPhotoQuality = { chosen ->
+                                val src = pending?.sourceUri
+                                if (src != null && chosen != pending.photoQuality) {
+                                    stagePhotoWithQuality(src, chosen, hintNote = null)
+                                }
+                            },
+                            onRemove = {
+                                stagedAttachment?.cleanupTempFile()
+                                stagedAttachment = null
+                            }
                         )
                     }
-                }
 
-                // Staged attachment preview strip above input row
-                val pending = stagedAttachment
-                if (pending != null || preparingAttachment) {
+                    // Composer input row
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 2.dp)
-                            .scytaleGlass(shape = RoundedCornerShape(14.dp))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (preparingAttachment) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                strokeWidth = 2.dp,
-                                color = cs.primary
-                            )
-                            Text(
-                                text = "Preparing encrypted attachment…",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = cs.onSurfaceVariant,
-                                modifier = Modifier.weight(1f)
-                            )
-                        } else if (pending != null) {
-                            if (pending.previewBitmap != null) {
-                                Image(
-                                    bitmap = pending.previewBitmap,
-                                    contentDescription = pending.fileName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                        IconButton(
+                            onClick = { showAttachTray = !showAttachTray },
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (showAttachTray) cs.primary.copy(alpha = 0.22f)
+                                    else cs.surfaceVariant.copy(alpha = 0.55f)
                                 )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(cs.secondary.copy(alpha = 0.18f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Description,
-                                        contentDescription = null,
-                                        tint = cs.secondary
-                                    )
-                                }
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
+                        ) {
+                            Icon(
+                                imageVector = if (showAttachTray) Icons.Default.Close else Icons.Default.AttachFile,
+                                contentDescription = "Attach photo or document",
+                                tint = if (showAttachTray) cs.primary else cs.onSurface
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            placeholder = {
                                 Text(
-                                    text = pending.fileName,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = cs.onSurface,
+                                    if (stagedAttachment != null) "Add a caption (optional)…" else "Encrypted message…",
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Text(
-                                    text = "${ChatAttachmentHelpers.formatFileSize(pending.bytes.size.toLong())} · Ready to encrypt",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = cs.primary
-                                )
-                            }
+                            },
+                            maxLines = 4,
+                            shape = RoundedCornerShape(22.dp),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Sentences,
+                                autoCorrectEnabled = true,
+                            ),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = cs.primary.copy(alpha = 0.75f),
+                                unfocusedBorderColor = cs.outline.copy(alpha = 0.45f),
+                                focusedContainerColor = cs.surface.copy(alpha = 0.30f),
+                                unfocusedContainerColor = cs.surface.copy(alpha = 0.22f),
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        val canSend = !preparingAttachment && (draft.isNotBlank() || stagedAttachment != null)
+                        if (canSend) {
                             IconButton(
-                                onClick = { stagedAttachment = null },
-                                modifier = Modifier.size(32.dp)
+                                onClick = {
+                                    val caption = draft.trim()
+                                    val att = stagedAttachment
+                                    if (att != null) {
+                                        draft = ""
+                                        stagedAttachment = null
+                                        showAttachTray = false
+                                        onSendFileFromPath(
+                                            caption,
+                                            att.fileName,
+                                            att.mimeType,
+                                            att.stagedFilePath,
+                                            att.previewJpegBytes,
+                                        )
+                                    } else if (caption.isNotEmpty()) {
+                                        draft = ""
+                                        onSendMessage(caption)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .background(cs.primary)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Remove attachment",
-                                    tint = cs.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Send encrypted message",
+                                    tint = cs.onPrimary
+                                )
+                            }
+                        } else {
+                            IconButton(
+                                enabled = !preparingAttachment,
+                                onClick = {
+                                    showAttachTray = false
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        voicePlayer.stop()
+                                        voiceRecorder.start(scope) { finishAndSendVoiceNote() }
+                                            .onFailure {
+                                                Toast.makeText(
+                                                    context,
+                                                    it.message ?: "Microphone unavailable",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                    } else {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .background(cs.secondary.copy(alpha = 0.24f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = "Record encrypted voice note",
+                                    tint = cs.secondary
                                 )
                             }
                         }
-                    }
-                }
-
-                // Composer input row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    IconButton(
-                        onClick = { showAttachTray = !showAttachTray },
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (showAttachTray) cs.primary.copy(alpha = 0.22f)
-                                else cs.surfaceVariant.copy(alpha = 0.55f)
-                            )
-                    ) {
-                        Icon(
-                            imageVector = if (showAttachTray) Icons.Default.Close else Icons.Default.AttachFile,
-                            contentDescription = "Attach photo or document",
-                            tint = if (showAttachTray) cs.primary else cs.onSurface
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        placeholder = {
-                            Text(
-                                if (stagedAttachment != null) "Add a caption (optional)…" else "Encrypted message…",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        maxLines = 4,
-                        shape = RoundedCornerShape(22.dp),
-                        keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.Sentences,
-                            autoCorrectEnabled = true,
-                        ),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = cs.primary.copy(alpha = 0.75f),
-                            unfocusedBorderColor = cs.outline.copy(alpha = 0.45f),
-                            focusedContainerColor = cs.surface.copy(alpha = 0.30f),
-                            unfocusedContainerColor = cs.surface.copy(alpha = 0.22f),
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    val canSend = !preparingAttachment && (draft.isNotBlank() || stagedAttachment != null)
-                    IconButton(
-                        enabled = canSend,
-                        onClick = {
-                            val caption = draft.trim()
-                            val att = stagedAttachment
-                            if (att != null) {
-                                draft = ""
-                                stagedAttachment = null
-                                showAttachTray = false
-                                onSendAttachment(caption, att.fileName, att.mimeType, att.bytes)
-                            } else if (caption.isNotEmpty()) {
-                                draft = ""
-                                onSendMessage(caption)
-                            }
-                        },
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (canSend) cs.primary else cs.surfaceVariant.copy(alpha = 0.65f)
-                            )
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Send encrypted message",
-                            tint = if (canSend) cs.onPrimary else cs.onSurfaceVariant
-                        )
                     }
                 }
             }
@@ -660,6 +728,19 @@ fun ChatScreen(
                                 color = Color.White.copy(alpha = 0.72f)
                             )
                         }
+                        IconButton(onClick = {
+                            scope.launch {
+                                onSaveAttachmentToDevice(viewing.messageId)
+                                    .onSuccess { dest ->
+                                        Toast.makeText(context, "Saved to $dest", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(context, err.message ?: "Save failed", Toast.LENGTH_SHORT).show()
+                                    }
+                            }
+                        }) {
+                            Icon(Icons.Default.Download, contentDescription = "Save to Gallery", tint = Color.White)
+                        }
                         IconButton(onClick = { openExternalAttachment(viewing.messageId, shareOnly = true) }) {
                             Icon(Icons.Default.Share, contentDescription = "Share photo", tint = Color.White)
                         }
@@ -674,7 +755,7 @@ fun ChatScreen(
 }
 
 @Composable
-private fun AttachmentPickerChip(
+internal fun AttachmentPickerChip(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     tint: Color,
@@ -704,9 +785,14 @@ private fun AttachmentPickerChip(
 private fun ChatMessageBubble(
     message: FfiChatMessage,
     timeText: String,
+    liveTransferProgress: FfiFileTransferProgress?,
+    playbackState: VoicePlaybackState,
+    voicePlayer: VoiceNotePlayer,
     onLoadAttachment: suspend (messageId: String) -> FfiChatAttachment?,
+    onDownloadTransfer: (transferId: String) -> Unit,
     onOpenPhoto: (ImageBitmap) -> Unit,
     onOpenDocument: () -> Unit,
+    onSaveToDevice: () -> Unit,
     onRetry: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -718,11 +804,19 @@ private fun ChatMessageBubble(
     }
 
     val hasAttachment = !message.attachmentName.isNullOrBlank()
-    val isImage = hasAttachment && ChatAttachmentHelpers.isImageMime(message.attachmentMime)
+    val transferId = message.fileTransferId
+    val effectiveTransferStatus = liveTransferProgress?.status ?: message.fileTransferStatus
+    val isPendingChunked = transferId != null && effectiveTransferStatus != "completed"
+    val sizeBytes = message.attachmentSize?.toLong() ?: 0L
+    val isAudio = hasAttachment && !isPendingChunked && ChatAttachmentHelpers.isAudioMime(message.attachmentMime)
+    val isInlineRenderableImage = hasAttachment &&
+        !isPendingChunked &&
+        ChatAttachmentHelpers.isImageMime(message.attachmentMime) &&
+        sizeBytes <= ChatAttachmentHelpers.MAX_ATTACHMENT_BYTES.toLong()
     var loadedImage by remember(message.messageId) { mutableStateOf<ImageBitmap?>(null) }
 
-    LaunchedEffect(message.messageId, isImage) {
-        if (isImage && loadedImage == null) {
+    LaunchedEffect(message.messageId, isInlineRenderableImage, effectiveTransferStatus) {
+        if (isInlineRenderableImage && loadedImage == null) {
             val att = onLoadAttachment(message.messageId)
             if (att != null && att.data.isNotEmpty()) {
                 loadedImage = withContext(Dispatchers.IO) {
@@ -756,7 +850,26 @@ private fun ChatMessageBubble(
                 .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (isImage) {
+            if (isPendingChunked && transferId != null) {
+                ChunkedFileOfferCard(
+                    fileName = message.attachmentName.orEmpty(),
+                    mimeType = message.attachmentMime,
+                    totalBytes = sizeBytes,
+                    transferStatus = effectiveTransferStatus ?: "offered",
+                    previewJpeg = message.filePreviewJpeg,
+                    liveProgress = liveTransferProgress,
+                    onDownloadClick = { onDownloadTransfer(transferId) },
+                )
+            } else if (isAudio) {
+                VoiceNoteBubbleContent(
+                    messageId = message.messageId,
+                    durationMs = message.voiceDurationMs?.toInt(),
+                    fileSizeBytes = message.attachmentSize?.toLong(),
+                    playbackState = playbackState,
+                    voicePlayer = voicePlayer,
+                    onLoadAttachment = onLoadAttachment,
+                )
+            } else if (isInlineRenderableImage) {
                 val bmp = loadedImage
                 if (bmp != null) {
                     Image(
@@ -786,53 +899,12 @@ private fun ChatMessageBubble(
                     }
                 }
             } else if (hasAttachment) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(cs.surface.copy(alpha = 0.42f))
-                        .clickable(onClick = onOpenDocument)
-                        .padding(horizontal = 10.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(cs.secondary.copy(alpha = 0.22f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Description,
-                            contentDescription = null,
-                            tint = cs.secondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = message.attachmentName.orEmpty(),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = cs.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = ChatAttachmentHelpers.formatFileSize(
-                                message.attachmentSize?.toLong() ?: 0L
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = cs.onSurfaceVariant
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.Default.OpenInNew,
-                        contentDescription = "Open document",
-                        tint = cs.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
+                CompletedDocumentCard(
+                    fileName = message.attachmentName.orEmpty(),
+                    sizeBytes = sizeBytes,
+                    onOpenDocument = onOpenDocument,
+                    onSaveToDevice = onSaveToDevice,
+                )
             }
 
             if (message.textUtf8.isNotBlank()) {
@@ -882,15 +954,15 @@ private fun ChatMessageBubble(
                         FfiChatDeliveryState.FAILED -> {
                             Icon(
                                 imageVector = Icons.Default.ErrorOutline,
-                                contentDescription = "Failed",
-                                tint = ScytaleCrimson,
+                                contentDescription = "Queued",
+                                tint = ScytaleAmber,
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(2.dp))
                             Text(
-                                text = "Tap to retry",
+                                text = "Queued · Tap to retry",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = ScytaleCrimson
+                                color = ScytaleAmber
                             )
                         }
                     }
@@ -898,106 +970,4 @@ private fun ChatMessageBubble(
             }
         }
     }
-}
-
-private fun queryDisplayName(context: Context, uri: Uri, fallback: String): String {
-    val name = runCatching {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
-    }.getOrNull()
-    return ChatAttachmentHelpers.sanitizeFileName(name, fallback)
-}
-
-private fun preparePhotoAttachment(context: Context, uri: Uri): Result<StagedAttachment> = runCatching {
-    val resolver = context.contentResolver
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        ?: error("Unable to open photo")
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) error("Selected file is not a valid image")
-
-    val maxDim = max(bounds.outWidth, bounds.outHeight)
-    var sample = 1
-    while (maxDim / sample > ChatAttachmentHelpers.MAX_PHOTO_DIMENSION_PX) {
-        sample *= 2
-    }
-    val decoded = resolver.openInputStream(uri)?.use {
-        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
-    } ?: error("Failed to decode photo")
-
-    val longest = max(decoded.width, decoded.height)
-    val scaled = if (longest > ChatAttachmentHelpers.MAX_PHOTO_DIMENSION_PX) {
-        val ratio = ChatAttachmentHelpers.MAX_PHOTO_DIMENSION_PX.toFloat() / longest.toFloat()
-        Bitmap.createBitmap(
-            decoded, 0, 0, decoded.width, decoded.height,
-            Matrix().apply { postScale(ratio, ratio) }, true
-        )
-    } else {
-        decoded
-    }
-
-    val baos = ByteArrayOutputStream()
-    scaled.compress(Bitmap.CompressFormat.JPEG, 85, baos)
-    val jpegBytes = baos.toByteArray()
-    if (jpegBytes.size > ChatAttachmentHelpers.MAX_ATTACHMENT_BYTES) {
-        if (scaled !== decoded) scaled.recycle()
-        decoded.recycle()
-        error("Compressed image exceeds 8 MB limit")
-    }
-
-    val previewBitmap = scaled.asImageBitmap()
-    if (scaled !== decoded) {
-        decoded.recycle()
-    }
-
-    val baseName = queryDisplayName(context, uri, "photo.jpg")
-    val finalName = if (baseName.endsWith(".jpg", ignoreCase = true) || baseName.endsWith(".jpeg", ignoreCase = true)) {
-        baseName
-    } else {
-        "${baseName.substringBeforeLast('.')}.jpg"
-    }
-    StagedAttachment(
-        fileName = finalName,
-        mimeType = "image/jpeg",
-        bytes = jpegBytes,
-        previewBitmap = previewBitmap,
-    )
-}
-
-private fun prepareDocumentAttachment(context: Context, uri: Uri): Result<StagedAttachment> = runCatching {
-    val resolver = context.contentResolver
-    val mimeType = resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
-    val fileName = queryDisplayName(context, uri, "document.bin")
-
-    val bytes = resolver.openInputStream(uri)?.use { input ->
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(16 * 1024)
-        var total = 0
-        while (true) {
-            val read = input.read(buf)
-            if (read <= 0) break
-            total += read
-            if (total > ChatAttachmentHelpers.MAX_ATTACHMENT_BYTES) {
-                error("File exceeds 8 MB E2EE limit")
-            }
-            out.write(buf, 0, read)
-        }
-        out.toByteArray()
-    } ?: error("Unable to open selected file")
-
-    if (bytes.isEmpty()) error("Selected file is empty")
-
-    val preview = if (ChatAttachmentHelpers.isImageMime(mimeType)) {
-        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
-    } else {
-        null
-    }
-
-    StagedAttachment(
-        fileName = fileName,
-        mimeType = mimeType,
-        bytes = bytes,
-        previewBitmap = preview,
-    )
 }

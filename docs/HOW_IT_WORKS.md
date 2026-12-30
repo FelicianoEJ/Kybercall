@@ -1,6 +1,6 @@
-# How Scytale Works (v1.0.0)
+# How Scytale Works
 
-This guide explains Scytale's end-to-end architecture, cryptographic layers, session and call establishment, how Iroh relays and NAT traversal work, and what every option in **Network Connections** does.
+This guide explains Scytale's end-to-end architecture, cryptographic layers, session and call establishment, serverless group chat and async voice notes, configurable photo quality and 100 MB chunked E2EE file transfers, biometric lock and forensic self-destruct, how Iroh relays and NAT traversal work, and what every option in **Network Connections** does.
 
 ---
 
@@ -9,11 +9,13 @@ This guide explains Scytale's end-to-end architecture, cryptographic layers, ses
 1. [High-Level System Architecture](#1-high-level-system-architecture)
 2. [Device Identity, Encrypted Vault & Serverless Pairing](#2-device-identity-encrypted-vault--serverless-pairing)
 3. [Three-Layer Encryption & Key Hierarchy](#3-three-layer-encryption--key-hierarchy)
-4. [Call Establishment, Media Streaming & Hardened Hangup](#4-call-establishment-media-streaming--hardened-hangup)
-5. [End-to-End Encrypted Chat & Attachments](#5-end-to-end-encrypted-chat--attachments)
-6. [How Iroh Relays, NAT Traversal & Hole-Punching Work](#6-how-iroh-relays-nat-traversal--hole-punching-work)
-7. [Complete Guide to Network Connection Options](#7-complete-guide-to-network-connection-options)
-8. [Recommended Network Recipes](#8-recommended-network-recipes)
+4. [Call Establishment, Media Streaming, Screen-Awake Policy & Hardened Hangup](#4-call-establishment-media-streaming-screen-awake-policy--hardened-hangup)
+5. [Serverless E2EE Chat, Group Mesh, Voice Notes & Offline Delivery Queue](#5-serverless-e2ee-chat-group-mesh-voice-notes--offline-delivery-queue)
+6. [Photo Quality, EXIF Stripping, Peer Hints & Chunked E2EE File Transfer (/scytale/file/1)](#6-photo-quality-exif-stripping-peer-hints--chunked-e2ee-file-transfer-scytalefile1)
+7. [Biometric Lock, Screen Shield, Cache Hygiene & Forensic Self-Destruct](#7-biometric-lock-screen-shield-cache-hygiene--forensic-self-destruct)
+8. [How Iroh Relays, NAT Traversal & Hole-Punching Work](#8-how-iroh-relays-nat-traversal--hole-punching-work)
+9. [Complete Guide to Network Connection Options](#9-complete-guide-to-network-connection-options)
+10. [Recommended Network Recipes & Diagnostics](#10-recommended-network-recipes--diagnostics)
 
 ---
 
@@ -24,11 +26,13 @@ Scytale has **no central backend, no phone-number registration, no Google FCM pu
 ```mermaid
 flowchart TD
     subgraph Android["Android App Layer (Kotlin + Jetpack Compose)"]
-        UI["Compose Material 3 UI (Contacts, Chat, Call, Network, Appearance, Logs)"]
-        MediaHW["Hardware Media Pipelines (CameraX, MediaCodec H.264, AudioRecord/Track AEC)"]
-        Telecom["Jetpack Core-Telecom & Foreground Services (CallStyle + Always-Reachable)"]
+        UI["Compose Material 3 Glass UI (Home, Chat, Groups, Call, Network, Storage, Security, Guides, Logs)"]
+        MediaHW["Hardware Media Pipelines (CameraX, MediaCodec H.264 + LUT, AudioRecord AEC, AAC-LC Voice Notes)"]
+        MediaPolicy["Media & Photo Pipeline (ExifInterface, Lossless JpegExifStripper, MediaPolicyEvaluator)"]
+        SecUX["Device Security (BiometricPrompt, FLAG_SECURE, CallWindowPolicy, Self-Destruct Shredder)"]
+        Telecom["Jetpack Core-Telecom & Foreground Services (CallStyle, PARTIAL_WAKE_LOCK, Always-Reachable)"]
         Keystore["Android Keystore (StrongBox / TEE AES-256-GCM Key Wrapper)"]
-        Repo["ScytaleRepository (StateFlows, ConnectivityManager, Lifecycle)"]
+        Repo["ScytaleRepository (StateFlows, ConnectivityManager, Auto-Download Policy)"]
     end
 
     subgraph Bridge["Native Bridge (64-bit ARM64 / x86_64, 16 KB Aligned)"]
@@ -37,15 +41,15 @@ flowchart TD
     end
 
     subgraph Rust["Shared Rust Core Workspace"]
-        Core["scytale-core (Call FSM, Chat Engine, Peer Dialer, Tracing Bridge)"]
-        Crypto["scytale-crypto (libsignal v0.110 PQXDH, Double Ratchet, SPQR, RFC 9605 SFrame)"]
-        Storage["scytale-storage (Pure-Rust SQLCipher AES-256 Vault, Profiles, Chat DB)"]
-        Signaling["scytale-signaling (Iroh Endpoint, Relay Auth RCAN, Pkarr/mDNS, Nostr/WS)"]
+        Core["scytale-core (Call FSM, Chat & Group Mesh, Offline Queue, /scytale/file/1 Server/Client)"]
+        Crypto["scytale-crypto (libsignal v0.110 PQXDH, Double Ratchet, SPQR, RFC 9605 SFrame, AES-256-GCM File Cipher)"]
+        Storage["scytale-storage (Pure-Rust SQLCipher AES-256 Vault + e2ee_blobs Store)"]
+        Signaling["scytale-signaling (Iroh Endpoint, RCAN Relay Auth, Pkarr/mDNS, Nostr/WS)"]
         Media["scytale-media (Media over QUIC moq-lite-07, Audio/Video SFrame Tracks)"]
     end
 
     subgraph Net["Decentralized Transport & Optional Relays"]
-        QUIC["Iroh 1.7 QUIC + ML-KEM TLS 1.3 (Direct UDP Hole-Punching)"]
+        QUIC["Iroh 1.7 QUIC + ML-KEM TLS 1.3 (ALPNs: /scytale/ctrl/1, moq-lite-07, /scytale/file/1)"]
         Relay["Optional Iroh Relays (Outbound HTTPS/WSS 443 + QAD UDP 7842)"]
         Discovery["Discovery (LAN mDNS / Pkarr HTTPS / DNS)"]
         Ring["Optional Signaling Relays (Nostr wss:// / Custom WebSocket)"]
@@ -53,6 +57,8 @@ flowchart TD
 
     UI --> Repo
     MediaHW <--> Repo
+    MediaPolicy --> Repo
+    SecUX <--> Repo
     Telecom <--> Repo
     Keystore --> Repo
     Repo --> JNI
@@ -71,7 +77,7 @@ flowchart TD
 ```
 
 ### Key Architectural Principles
-- **Local-First Security**: All identities, Signal sessions, chat history, attachments, and network profiles live in an encrypted **SQLCipher** database (`scytale_vault.sqlite`) using Scytale's pure-Rust RustCrypto AES-256-CBC/PBKDF2 provider (zero OpenSSL/Perl).
+- **Local-First Security**: All identities, Signal sessions, chat & group history, inline attachments, offline delivery queues, file transfer keys, and network profiles live in an encrypted **SQLCipher** database (`filesDir/scytale_vault.sqlite`) using Scytale's pure-Rust RustCrypto AES-256-CBC/PBKDF2 provider (zero OpenSSL/Perl). Large files (`> 4 MiB`) live encrypted per chunk in `filesDir/e2ee_blobs/<transfer_id>.enc`.
 - **Hardware-Backed Vault Unlock**: The 32-byte database key is wrapped inside **Android Keystore (StrongBox or TEE)**, unwrapped only while opening SQLCipher, and immediately zeroized from JVM memory.
 - **Zero Build-Time Server Lock-In**: The app ships with an empty relay list (`Zero-Server (LAN & Direct)`). Every relay, API key, discovery resolver, and signaling endpoint is configured and hot-reloaded at runtime without restarting.
 
@@ -111,53 +117,60 @@ flowchart LR
 
 ### Safety Numbers & Identity Change Blocking
 - Both peers compute identical **60-digit Signal Safety Numbers** (and a scannable binary QR fingerprint using `libsignal_protocol::Fingerprint`, version 2, 5,200 SHA-512 iterations).
-- If a contact's cryptographic `IdentityKey` ever changes unexpectedly (for example, device reinstall or active MITM attempt), Scytale immediately transitions that contact to `IdentityChanged`, displays a prominent warning banner, and **hard-blocks calls** until the user explicitly re-verifies Safety Numbers.
+- If a contact's cryptographic `IdentityKey` ever changes unexpectedly (for example, device reinstall, Self-Destruct wipe, or an active MITM attempt), Scytale immediately transitions that contact to `IdentityChanged`, displays a prominent warning banner, and **hard-blocks calls** until the user explicitly re-verifies Safety Numbers.
 
 ---
 
 ## 3. Three-Layer Encryption & Key Hierarchy
 
-Every voice and video call is protected by **three independent cryptographic layers** plus **Channel Binding** tying the transport identity to the Signal identity.
+Every voice and video call is protected by **three independent cryptographic layers** plus **Channel Binding** tying the transport identity to the Signal identity, and large files add a dedicated **AES-256-GCM per-chunk AEAD layer**.
 
 ```mermaid
 flowchart LR
     subgraph Raw["Plaintext on Device"]
         Voice["PCM16 / Opus Audio Frame"]
         Video["H.264 Video Frame (NALU)"]
-        Ctrl["CallOffer / CallAnswer / Chat / Attachments"]
+        Ctrl["Call Control / Chat / Groups / Voice Notes / FileOffers"]
+        BigFile["Large File (> 4 MiB, up to 100 MiB)"]
     end
 
-    subgraph L3["Layer 3: RFC 9605 SFrame (Media Frames)"]
+    subgraph L3["Layer 3: RFC 9605 SFrame (Live Media)"]
         HKDF["HKDF-SHA512 Domain Separation (scytale-sframe-audio-v1 / video-v1)"]
-        SFrame["AES-256-GCM Per-Frame Encryption + KID + CTR Replay Protection (256 Window)"]
+        SFrame["AES-256-GCM Per-Frame Encryption + KID + CTR Replay Window (256)"]
         Voice --> SFrame
         Video --> SFrame
         HKDF --> SFrame
+    end
+
+    subgraph FileEnc["Chunked File AEAD (256 KiB Chunks)"]
+        ChunkGCM["AES-256-GCM + XOR Chunk Nonce + Bound AAD + Full SHA-256"]
+        BigFile --> ChunkGCM
     end
 
     subgraph L2["Layer 2: signalapp/libsignal v0.110.0"]
         Signal["PQXDH (X25519 + ML-KEM/Kyber-1024) + Double Ratchet + SPQR"]
         Ctrl --> Signal
         Signal -->|"Delivers 32B Per-Direction Media Secrets & Rotates Every 60s"| HKDF
+        Signal -->|"Delivers 32B file_key + 12B base_nonce + file_sha256"| ChunkGCM
     end
 
     subgraph L1["Layer 1: Iroh 1.7 QUIC + TLS 1.3"]
         TLS["Post-Quantum ML-KEM TLS 1.3 + Mutual Ed25519 EndpointId Auth"]
         SFrame -->|"moq-lite-07 Broadcasts"| TLS
         Signal -->|"/scytale/ctrl/1 WireEnvelope"| TLS
+        ChunkGCM -->|"/scytale/file/1 SCFT v1 Pull"| TLS
     end
 
     TLS -->|"Encrypted QUIC Datagrams (Direct UDP or Zero-Knowledge Relay)"| Wire["Untrusted Network / Relay"]
 ```
 
-### Why Three Layers?
+### Why Multiple Independent Layers?
 1. **Layer 1 — Transport (`iroh 1.7` QUIC + ML-KEM TLS 1.3)**: Encrypts all packet headers/streams on the wire and mutually authenticates both peers' 32-byte Ed25519 `EndpointId`s. Relays cannot read QUIC payloads.
-2. **Layer 2 — Control, Chat & Key Exchange (`signalapp/libsignal v0.110.0`)**: Provides post-quantum initial key agreement (**PQXDH**), forward secrecy and post-compromise security (**Double Ratchet** + **SPQR**), and cryptographic authentication of every call offer, answer, media key rotation, hangup, text message, and attachment.
+2. **Layer 2 — Control, Messaging, Groups & Key Exchange (`signalapp/libsignal v0.110.0`)**: Provides post-quantum initial key agreement (**PQXDH**), forward secrecy and post-compromise security (**Double Ratchet** + **SPQR**), and cryptographic authentication of every call offer, answer, media key rotation, hangup, 1:1 message, pairwise group message, voice note, peer quality preference, and chunked file offer.
 3. **Layer 3 — Real-Time Media Frames (RFC 9605 SFrame)**: Encrypts every individual audio and video frame with `AES_256_GCM_SHA512_128` *before* handing it to **Media over QUIC (`moq-lite-07`)**.
-   - Caller and callee each generate an independent 32-byte `CallMediaSecret` (`tx_secret` / `rx_secret`).
-   - Keys are domain-separated for audio (`scytale-sframe-audio-v1`) and video (`scytale-sframe-video-v1`).
-   - Media keys can rotate seamlessly mid-call via `CallMediaKeyRotate` (with an incremented `KID` and a 3-second dual-key overlap window so in-flight frames decode without audio/video glitches).
-   - A 256-frame sliding replay window drops duplicated or replayed media frames prior to decoding.
+   - Caller and callee each generate an independent 32-byte `CallMediaSecret` (`tx_secret` / `rx_secret`), domain-separated for audio (`scytale-sframe-audio-v1`) and video (`scytale-sframe-video-v1`).
+   - Media keys rotate seamlessly mid-call via `CallMediaKeyRotate` (incremented `KID` + 3-second dual-key overlap grace window) and enforce a 256-frame sliding replay window.
+4. **Chunked Large-File AEAD (`scytale-crypto::file_cipher`)**: Encrypts files `> 4 MiB` in 256 KiB chunks with AES-256-GCM + XOR-derived nonces + chunk/transfer-bound AAD + full-file SHA-256, keeping file keys exclusively inside Layer 2 (`libsignal`) and SQLCipher.
 
 ### QUIC ↔ Signal Channel Binding (Anti-MITM)
 To guarantee that the remote Iroh transport peer is cryptographically bound to the Signal identity (preventing unknown-key-share or relay substitution attacks):
@@ -174,7 +187,7 @@ To guarantee that the remote Iroh transport peer is cryptographically bound to t
 
 ---
 
-## 4. Call Establishment, Media Streaming & Hardened Hangup
+## 4. Call Establishment, Media Streaming, Screen-Awake Policy & Hardened Hangup
 
 ### Step-by-Step 1:1 Call Flow
 
@@ -202,7 +215,7 @@ sequenceDiagram
 
     A->>B: Send length-prefixed WireEnvelope (encrypted CallOffer)
     Note over B: Decrypt via libsignal, verify TrustState != IdentityChanged
-    Note over B: Ring user via Android Core-Telecom / IncomingCallActivity
+    Note over B: Ring via Core-Telecom / IncomingCallActivity (FLAG_KEEP_SCREEN_ON for video)
 
     B->>A: User Accepts -> Send encrypted CallAnswer (rx_secret + channel_binding_mac)
     Note over A: Verify remote EndpointId + HMAC-SHA256 channel_binding_mac
@@ -215,7 +228,8 @@ sequenceDiagram
         B->>A: MoQ Broadcast scytale/{call_id}/{prefix} (audio/opus-sframe + video/h264-sframe)
     end
 
-    opt Mid-Call Key Rotation
+    opt Mid-Call Video Quality Tuning & Key Rotation
+        Note over A: Adjust H.264 resolution/bitrate/exposure/tint/LUT live without restarting call
         A->>B: Encrypted CallMediaKeyRotate (new KID + secret over /scytale/ctrl/1)
         Note over A,B: Switch SFrame KID seamlessly with 3s overlap grace window
     end
@@ -242,6 +256,14 @@ stateDiagram-v2
     Ending --> Idle: Hardware stopped & call log persisted
 ```
 
+### Video Call Screen-Awake & Lockscreen Handoff (`CallWindowPolicy`)
+To prevent either the caller or callee screen from dimming and locking during long hands-free video calls (including when answering directly from the lockscreen or when watching a remote video feed with local camera muted):
+- **`CallWindowPolicy.shouldKeepScreenOn`**: Returns `true` whenever a call is in `DIALING`, `RINGING`, `CONNECTING_MEDIA`, or `ACTIVE` and video is part of the call (`call.withVideo || localVideoEnabled || remoteVideoActive`). Voice-only calls return `false` so the screen sleeps naturally to save power.
+- **Triple-Layer Keep-Awake**:
+  1. `MainActivity` applies `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` reactively alongside synchronous + reactive `setShowWhenLocked(true)` / `setTurnScreenOn(true)` (handling incoming lockscreen handoff cleanly even before `onResume`).
+  2. `ActiveCallScreen` binds `View.keepScreenOn` directly to the active Compose root view.
+  3. `IncomingCallActivity` sets `FLAG_KEEP_SCREEN_ON` for incoming video calls, and `ScytaleCallService` holds a ref-counted `PARTIAL_WAKE_LOCK` (`Scytale:ActiveCallCpu`) so background CPU/QUIC transport never throttles.
+
 ### CVE-2026-113380 Hardened Immediate Hangup
 When a user hangs up:
 1. Local microphone (`AudioRecord`) and camera (`CameraX` + `MediaCodec`) hardware are stopped **synchronously** on the caller's thread.
@@ -250,30 +272,155 @@ When a user hangs up:
 
 ---
 
-## 5. End-to-End Encrypted Chat & Attachments
+## 5. Serverless E2EE Chat, Group Mesh, Voice Notes & Offline Delivery Queue
 
-Scytale's 1:1 messaging reuses the exact same `libsignal` Double Ratchet session and `/scytale/ctrl/1` Iroh QUIC control channel (up to **16 MiB** wire frames, supporting photos and documents up to **8 MB**).
+Scytale supports 1:1 chats, **serverless E2EE group chats**, and **asynchronous AAC-LC voice notes** using the exact same `libsignal` PQXDH + Double Ratchet sessions over `/scytale/ctrl/1` — with **zero group servers or message brokers**.
 
 ```mermaid
 sequenceDiagram
     participant A as Sender (Device A)
     participant DB_A as SQLCipher (Device A)
-    participant B as Recipient (Device B)
-    participant DB_B as SQLCipher (Device B)
+    participant B as Member B (Online)
+    participant C as Member C (Offline)
 
-    A->>DB_A: Persist ChatMessage (+ ChatAttachment blob) as Sending
-    Note over A: Encrypt ChatEnvelope (text / fileName / mimeType / bytes) via libsignal
-    A->>B: Reuse active call or pooled /scytale/ctrl/1 QUIC conn (or fresh 15s dial)
-    Note over A: If payload is up to 48 KiB and Nostr/WS relay enabled, also publish blinded ring
-    B->>B: Decrypt via libsignal Double Ratchet
-    B->>DB_B: Save message & attachment blob + increment unread count
-    B->>A: Send encrypted ChatEnvelope DeliveryReceipt
-    A->>DB_A: Upgrade delivery state (Sending -> Sent -> Delivered)
+    A->>DB_A: Persist GroupMessage (+ optional voice note / attachment <= 4 MiB)
+    par Pairwise libsignal Fan-Out (Zero Central Group Server)
+        Note over A,B: Dial /scytale/ctrl/1 -> Succeeds
+        A->>B: libsignal ChatEnvelope (group_id, roster, text/voice_duration_ms/bytes)
+        B-->>A: Encrypted DeliveryReceipt -> Mark Delivered
+    and Offline Peer Handling
+        Note over A,C: Dial /scytale/ctrl/1 -> Peer Offline (Aborts BEFORE Ratchet Advance)
+        A->>DB_A: Enqueue (target_peer=C, message_id, group_id) in pending_deliveries
+    end
+
+    Note over C: Later: Device C comes online (connects to relay or dials A)
+    C->>A: Authenticated QUIC connection / Relay Reconnect / Network Change
+    A->>DB_A: Auto-Flush pending_deliveries for Peer C
+    A->>C: Encrypt & Deliver queued ChatEnvelope (auto-materializes group from roster)
+    C-->>A: Encrypted DeliveryReceipt -> Remove from pending_deliveries
 ```
+
+### How Each Capability Works
+- **Serverless Pairwise Group Mesh**: Creating a group generates a UUID `group_id` locally and sends a control `ChatEnvelope` (`is_group_control=true, action="sync"`) to every member individually over their own 1:1 Signal session. Every content message also carries `group_id`, `group_name`, and `group_member_peer_ids` so a peer who was offline at creation time automatically reconstructs the group upon receiving the first message.
+- **Asynchronous Voice Notes**: Android `MediaRecorder` records mono **24 kHz / 32 kbps AAC-LC** (`.m4a`, `audio/mp4`, up to 180 seconds / ~720 KB), renders a live amplitude waveform in the composer, sends it encrypted inside `ChatEnvelope` with `voice_duration_ms`, persists it inside SQLCipher (`chat_attachments` / `group_attachments`), and shreds the temporary recording file immediately.
+- **Durable Offline Delivery Queue (`pending_deliveries`)**: When a recipient is unreachable and no external Nostr/WS relay is configured, `deliver_control_envelope_to_peer` attempts the QUIC dial *before* advancing the Double Ratchet so no ratchet keys are wasted on failed dials. Queued messages, voice notes, and file offers auto-flush whenever:
+  1. That peer opens an authenticated incoming QUIC connection (matching its Ed25519 `EndpointId`),
+  2. The local device's Iroh home relay reconnects,
+  3. Android `ConnectivityManager` reports a network switch (Wi-Fi ↔ Cellular), or
+  4. The user resumes Scytale into the foreground.
 
 ---
 
-## 6. How Iroh Relays, NAT Traversal & Hole-Punching Work
+## 6. Photo Quality, EXIF Stripping, Peer Hints & Chunked E2EE File Transfer (`/scytale/file/1`)
+
+Scytale gives both senders and receivers complete control over **compression vs. uncompressed originals**, **metadata privacy**, and **large file transfers up to 100 MB** without requiring devices to lock into one rigid global setting.
+
+### A. Configurable Photo Quality, EXIF Pipeline & Advisory Peer Hints
+
+```mermaid
+flowchart TD
+    Pick["User Picks Photo in Chat / Group"] --> HintCheck{"1:1 Chat & Respect Peer Hint ON?"}
+    HintCheck -->|"Yes (Peer advertises Standard / HD / Original)"| AutoPick["Auto-select Peer's Preferred Tier + Show Banner"]
+    HintCheck -->|"No / Group / Peer = Any"| LocalDef["Use Local Default (Standard / HD / Original)"]
+    AutoPick --> PreviewBar["Staged Preview Bar (1-Tap Override Chips: Standard / HD / Original)"]
+    LocalDef --> PreviewBar
+
+    PreviewBar -->|"Standard (1600px, 85%) or HD (2560px, 92%)"| Resize["Decode + Apply ExifInterface Rotation + Re-encode JPEG (EXIF Stripped)"]
+    PreviewBar -->|"Original (Uncompressed)"| StripCheck{"Strip EXIF Metadata ON & JPEG?"}
+    StripCheck -->|"Yes"| Lossless["JpegExifStripper: Lossless APP1/APP13/COM Removal (Preserves Pixels + ICC APP2)"]
+    StripCheck -->|"No / Non-JPEG (PNG, HEIC, WebP)"| RawCopy["Stream Exact Native Bytes Unmodified"]
+
+    Resize --> SizeCheck{"Prepared File Size <= 4 MiB?"}
+    Lossless --> SizeCheck
+    RawCopy --> SizeCheck
+
+    SizeCheck -->|"Yes (<= 4 MiB)"| Inline["Inline Signal ChatEnvelope + SQLCipher Blob (Max Wire 32 MiB)"]
+    SizeCheck -->|"No (4 MiB .. 100 MiB)"| Chunked["256 KiB AES-256-GCM Chunked Blob -> e2ee_blobs/ + /scytale/file/1 Offer"]
+```
+
+- **Three Quality Tiers**:
+  - **Standard (Default)**: Resized to max `1600 px` long edge, `85%` JPEG, EXIF orientation baked in & metadata stripped (~150–400 KB).
+  - **HD**: Resized to max `2560 px` long edge, `92%` JPEG, EXIF orientation baked in & metadata stripped (~600 KB–2 MB).
+  - **Original (Uncompressed)**: Zero resizing and zero pixel recompression (full native resolution & format up to `100 MiB`). When **Strip EXIF Metadata** is enabled on a JPEG, `JpegExifStripper` strips `APP1` (EXIF/GPS/XMP), `APP13` (IPTC), and `COM` segments directly at the container level without touching DCT pixel blocks, keeping `APP0` (JFIF) and `APP2` (ICC color profiles) intact.
+- **Advisory Peer Quality Hints (Option 3)**:
+  - Each device selects an **Incoming Photo Preference** (`No Preference`, `Prefer Standard`, `Prefer HD`, or `Prefer Original`) in **Settings → Storage, Files & Media Quality**.
+  - Changes broadcast immediately to online paired contacts via `ControlMessage::PeerMediaPreference` (tag 17) and are also piggybacked on every outgoing `ChatEnvelope` (`sender_preferred_photo_quality`, tag 22) so offline peers converge automatically on the next message.
+  - Senders with **Respect Peer Quality Hints** enabled automatically stage photos at the peer's preferred tier, while keeping full override control via the 1-tap `Standard` / `HD` / `Original` chips in the preview bar.
+
+### B. Resumable Chunked E2EE File Transfer (`/scytale/file/1`) & Receiver Auto-Download Policy
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Sender (Device A)
+    participant BlobA as filesDir/e2ee_blobs/ (A)
+    participant B as Receiver (Device B)
+    participant BlobB as filesDir/e2ee_blobs/ (B)
+
+    Note over A: File > 4 MiB (up to 100 MiB)
+    A->>BlobA: Stream 256 KiB chunks -> AES-256-GCM (XOR nonce + bound AAD) + SHA-256
+    Note over A: Save transfer key/nonce/SHA-256 in SQLCipher file_transfers & shred staging file
+    A->>B: Signal ChatEnvelope FileOffer (/scytale/ctrl/1: transfer_id, file_key, nonce, sha256, <=32KB preview_jpeg)
+
+    Note over B: Persist offer in SQLCipher & render ChunkedFileOfferCard with preview thumbnail
+    Note over B: Evaluate MediaPolicyEvaluator (Wi-Fi limit vs Cellular limit, 0 = Always ask)
+
+    alt Under Auto-Download Limit OR User Taps Download
+        B->>A: Dial Iroh QUIC ALPN /scytale/file/1
+        B->>A: SCFT v1 Pull Request (transfer_id, start_chunk=received_chunks, HMAC-SHA256(file_key, ...))
+        Note over A: Verify constant-time HMAC + QUIC EndpointId is paired recipient / group member
+        A->>BlobA: O(1) Seek to start_chunk * (chunk_size + 16)
+        loop Streaming Verified Chunks (O(1) RAM)
+            A->>B: [4B cipher_len][AES-256-GCM chunk ciphertext]
+            B->>B: Verify AES-256-GCM tag + AAD (transfer_id, chunk_idx, total_chunks)
+            B->>BlobB: Append encrypted chunk + persist received_chunks progress
+        end
+        Note over B: Verify whole-file SHA-256 == file_sha256 -> Mark status = completed
+    end
+
+    opt User Taps Open or Save to Gallery / Downloads
+        B->>BlobB: Streaming decrypt_message_attachment_to_file (Zero-OOM)
+        Note over B: Share via FileProvider (cache/attachments/) OR write to MediaStore Pictures/Scytale / Downloads/Scytale
+    end
+```
+
+### Where Files Live on Disk
+| Storage Location | Encrypted? | Visible in Android Gallery? | Lifecycle & Cleanup |
+| :--- | :--- | :--- | :--- |
+| `filesDir/scytale_vault.sqlite` | **Yes** (SQLCipher AES-256, StrongBox/TEE KEK) | No (app-private) | Stores messages, voice notes, inline attachments (`≤ 4 MiB`), and chunk transfer keys |
+| `filesDir/e2ee_blobs/<id>.enc` | **Yes** (per-chunk AES-256-GCM) | No (app-private) | Stores encrypted chunks for files `> 4 MiB` up to `100 MiB` |
+| `cacheDir/attachments/` & `cacheDir/staging/` | Temporary plaintext only while staging or handing to external viewer | No (private cache) | Staging files shredded immediately after encrypt/save; export cache **auto-shredded on vault lock/background** (and via **Shred Export Cache Now**) |
+| `Pictures/Scytale/` & `Downloads/Scytale/` | Plaintext (user-requested export) | **Yes** (Android MediaStore) | Created **only** when the user explicitly taps **Save to Gallery / Downloads** |
+
+---
+
+## 7. Biometric Lock, Screen Shield, Cache Hygiene & Forensic Self-Destruct
+
+```mermaid
+flowchart TD
+    Trigger["Lock / Wipe Trigger"] --> LockPath["Biometric / PIN Lock"]
+    Trigger --> WipePath["Self-Destruct Wipe"]
+
+    LockPath --> L1["Cold Start / Background > Auto-Lock Timer (0s..15m)"]
+    L1 --> L2["Apply FLAG_SECURE + Overlay BiometricLockOverlay + Auto-Shred Export Cache"]
+    L2 --> L3["AndroidX BiometricPrompt (BIOMETRIC_STRONG or DEVICE_CREDENTIAL)"]
+    L3 -->|"Success"| Unlock["Reset Failed Counter & Resume App"]
+    L3 -->|"Failed >= Max Attempts (Optional)"| WipePath
+
+    WipePath --> W1["Manual WIPE / Failed-Unlock Limit / Dead-Man Inactivity Timer (7..30d)"]
+    W1 --> W2["1. Synchronously Stop Calls, Mic/Camera, Voice Recorder & Foreground Services"]
+    W2 --> W3["2. Cancel All Notifications & Await ScytaleEngine.shutdown()"]
+    W3 --> W4["3. 2-Pass Forensic Shred (SecureRandom + Zero + fsync) on Vault, e2ee_blobs, Caches, Logs & Wallpapers"]
+    W4 --> W5["4. Cryptographic Erasure: Delete Android Keystore KEK (org.scytale.app.vault.kek.v1) + Clear Prefs/DataStore"]
+    W5 --> W6["5. Re-Bootstrap Fresh Blank Identity"]
+```
+
+- **Why Both 2-Pass Shredding AND Keystore Deletion?** On flash storage (UFS/eMMC), controller wear-leveling can retain physical copies of overwritten blocks. Destroying the non-exportable hardware **Android Keystore KEK** (`org.scytale.app.vault.kek.v1`) provides **cryptographic erasure**, rendering any uncollected encrypted SQLCipher or `e2ee_blobs` pages permanently unreadable.
+- **Screen Shield (`FLAG_SECURE`)**: Independently toggleable in **Settings → Security & Self-Destruct** (and always enforced while the vault is locked) to prevent screenshots, screen recordings, and Android Recents thumbnails from capturing chat or call screens.
+
+---
+
+## 8. How Iroh Relays, NAT Traversal & Hole-Punching Work
 
 Home Wi-Fi routers and mobile carriers both place phones behind **NAT** (Network Address Translation — and on cellular, often **CGNAT / Symmetric NAT** plus **IPv6-only NAT64**). Inbound unsolicited UDP packets from the internet are normally dropped by those routers.
 
@@ -308,23 +455,23 @@ flowchart TD
 ### Step-by-Step Breakdown
 1. **Home Relay Registration (TCP 443)**: Both phones open a persistent **outbound** HTTPS/WebSocket connection to their configured Iroh relay (for example `https://usw1-1.relay.n0.iroh.link`) and authenticate their 32-byte `EndpointId`. Because the connection is outbound port 443, home firewalls and carrier NATs allow it through.
 2. **Android Cellular DNS (`ScytaleAndroidJni`)**: On startup, Scytale registers Android's `JavaVM` and `ApplicationContext` with Iroh's `n0-dns-resolver` (`install_android_jni_context`). This lets Iroh read live carrier DNS64 servers from `ConnectivityManager.getLinkProperties()` when on IPv6-only cellular networks, and automatically re-syncs whenever you switch between Wi-Fi and Cellular.
-3. **Instant Connectivity via Relay**: When Device A dials Device B, Iroh immediately sends encrypted QUIC handshake packets through the shared relay so the call starts ringing right away — **even before hole-punching finishes**.
+3. **Instant Connectivity via Relay**: When Device A dials Device B, Iroh immediately sends encrypted QUIC handshake packets through the shared relay so calls, chats, and `/scytale/file/1` streams start right away — **even before hole-punching finishes**.
 4. **QUIC Address Discovery (QAD) & Direct Hole-Punch Upgrade**:
    - Each phone probes the relay's QAD UDP port (default `7842`) to discover its external NAT-mapped `IP:port`.
    - Over the relay, both endpoints exchange encrypted Iroh DISCO hole-punching probes and send simultaneous UDP packets toward each other's public `IP:port`.
    - As soon as a direct UDP path responds, Iroh transparently migrates the live QUIC connection from **Relayed** to **Direct P2P** with zero dropped frames.
-   - If a strict symmetric NAT or corporate firewall blocks direct UDP, the call continues smoothly over the encrypted relay.
+   - If a strict symmetric NAT or corporate firewall blocks direct UDP, traffic continues smoothly over the encrypted relay.
 5. **Zero-Restart Hot-Reload (`RelayMap::empty()`)**: Even when Scytale boots in **Zero-Server** mode, it binds Iroh with `RelayMode::Custom(RelayMap::empty())` — contacting zero external servers while keeping a dormant `RelayTransport` actor ready. Switching to any relay profile in **Network Connections** activates the relay live in under a second with zero app restart.
 
 ### What Can a Relay See?
 | Visible to an Iroh Relay | Hidden from an Iroh Relay |
 | :--- | :--- |
 | Connecting IP addresses, timing/byte counts, and 32-byte Iroh `EndpointId`s | Call audio & video (encrypted by SFrame + QUIC TLS 1.3) |
-| Which `EndpointId` is sending packets to which `EndpointId` | Chat text, photos, documents, display names, Signal keys (encrypted by `libsignal` + QUIC TLS 1.3) |
+| Which `EndpointId` is sending packets to which `EndpointId` | Chat text, group rosters, voice notes, photos, chunked files, display names, Signal keys (encrypted by `libsignal` + AES-256-GCM + QUIC TLS 1.3) |
 
 ---
 
-## 7. Complete Guide to Network Connection Options
+## 9. Complete Guide to Network Connection Options
 
 Every option inside **Settings → Network Connections** belongs to a saved **NetworkProfile** stored in SQLCipher. You can create multiple profiles (e.g., *Home LAN*, *Public Relay*, *Self-Hosted Private*) and hot-switch between them with one tap.
 
@@ -370,23 +517,13 @@ flowchart TD
 
 When adding or editing a custom Iroh relay, you can configure:
 
-- **Auth Mode: `None`**
-  - No `Authorization` header is sent. Use for open public relays (`https://usw1-1.relay.n0.iroh.link`) or unauthenticated private LAN/VPN relays.
-- **Auth Mode: `Iroh Services API Key`**
-  - Accepts a `services...` API key from `services.iroh.computer` (including free Community / shared relays) or an OpenSSH Ed25519 PEM private key.
-  - **How it works securely**: Your API secret is **never transmitted over the network**. Scytale uses `iroh-services` locally on-device to mint a 30-day signed **RCAN (`RelayCap::Use`) capability token** cryptographically bound to *only your device's `EndpointId`*, and sends that scoped token in `Authorization: Bearer <token>`.
-- **Auth Mode: `Bearer Token`**
-  - Sends a static `Authorization: Bearer <token>` header (strips any leading `Bearer ` prefix automatically). Use for self-hosted `iroh-relay` deployments behind custom token auth or reverse proxies.
-- **QAD Port (QUIC Address Discovery UDP Port)**
-  - **Blank (Default)**: Probes UDP port `7842` for public IP discovery & direct NAT hole-punching.
-  - **`0`**: Disables QAD UDP probing (pure HTTPS/WebSocket relay only — useful if UDP `7842` is blocked on restrictive networks or proxies).
-  - **Custom Number (1–65535)**: Points QAD to a non-standard UDP port on a self-hosted relay.
-- **Live Relay Status & Probe**
-  - The **Live Relay Status** card displays real-time connection state for your home relay (`Connected`, `Connecting`, `Auth Denied: <reason>`, `Protocol Incompatible`, or error details). The **Probe** button tests reachability, RTT, and token authentication before saving.
+- **Auth Mode: `None`**: No `Authorization` header is sent. Use for open public relays (`https://usw1-1.relay.n0.iroh.link`) or unauthenticated private LAN/VPN relays.
+- **Auth Mode: `Iroh Services API Key`**: Accepts a `services...` API key from `services.iroh.computer` (including free Community / shared relays) or an OpenSSH Ed25519 PEM private key. Your API secret is **never transmitted over the network** — `iroh-services` mints a 30-day signed **RCAN (`RelayCap::Use`) capability token** locally on-device cryptographically bound to *only your device's `EndpointId`*.
+- **Auth Mode: `Bearer Token`**: Sends a static `Authorization: Bearer <token>` header (strips any leading `Bearer ` prefix automatically). Use for self-hosted `iroh-relay` deployments behind custom token auth or reverse proxies.
+- **QAD Port (QUIC Address Discovery UDP Port)**: Blank = default UDP `7842`; `0` = disables QAD UDP probing (pure HTTPS/WebSocket relay only); custom 1–65535 = custom UDP port on a self-hosted relay.
+- **Live Relay Status & Probe**: Displays real-time connection state for your home relay (`Connected`, `Connecting`, `Auth Denied: <reason>`, `Protocol Incompatible`, or error details). The **Probe** button tests reachability, RTT, and token authentication before saving.
 
 ### C. Peer Discovery Options
-
-How does Device A know *where* Device B is right now (its current IP or Home Relay)?
 
 | Option | How It Works | Privacy & Trade-Off |
 | :--- | :--- | :--- |
@@ -404,30 +541,20 @@ How does Device A know *where* Device B is right now (its current IP or Home Rel
 ### D. Serverless Signaling / Ringing Relays
 
 Optional WebSocket relays used alongside direct QUIC dialing for best-effort signaling and small encrypted envelopes (`<= 48 KiB`):
+- **Nostr Relay (`wss://...`)**: Wraps each `libsignal` `WireEnvelope` inside a Nostr ephemeral event (`kind 21059`), signed with a single-use **ephemeral secp256k1 key** and addressed to an **hourly rotating blinded rendezvous tag** `HKDF-SHA256(pair_tag_secret, floor(unix_secs / 3600))`.
+- **Custom WebSocket (`wss://...`)**: Connects to a custom WebSocket signaling server with optional **Custom HTTP Headers** (`Header-Name: value`, one per line).
+- **Direct Peer Only**: No external signaling relay is used; all call control, chats, groups, and file offers travel directly over Iroh QUIC (`/scytale/ctrl/1`).
 
-- **Nostr Relay (`wss://...`)**:
-  - Wraps each `libsignal` `WireEnvelope` inside a Nostr ephemeral event (`kind 21059`).
-  - Signs **every single event** with a brand-new throwaway **ephemeral secp256k1 key** and tags it with an **hourly rotating blinded rendezvous tag** derived via `HKDF-SHA256(pair_tag_secret, floor(unix_secs / 3600))`.
-  - Result: The Nostr relay cannot tell who is messaging whom or link events across hours.
-- **Custom WebSocket (`wss://...`)**:
-  - Connects to a custom WebSocket signaling server with optional **Custom HTTP Headers** (`Header-Name: value`, one per line — e.g., `Authorization: Bearer ...` or `X-API-Key: ...`).
-- **Direct Peer Only**:
-  - No external signaling relay is used; all call control and chat messages travel directly over Iroh QUIC (`/scytale/ctrl/1`).
+### E. Privacy, Proxy, Background Reachability & Profile Sharing
 
-### E. Privacy, Proxy & Background Reachability
-
-- **Force Relay Only** (`force_relay_only`): Stored in the `NetworkProfile` and validated to require at least one enabled Iroh relay (designed for users who prefer hiding their direct IP from peers over direct hole-punch latency).
+- **Force Relay Only** (`force_relay_only`): Stored in the `NetworkProfile` and validated to require at least one enabled Iroh relay (trades direct hole-punch latency for hiding your public IP from peers).
 - **SOCKS5 Proxy** (`socks5_proxy`): Optional proxy URI (e.g., `socks5h://127.0.0.1:9050` for Tor/Orbot).
-- **Always-Reachable Mode** (`Settings → Always-Reachable Mode`):
-  - Because Scytale does **not** use Google FCM or any central push notification server, Android's Doze mode can freeze background sockets when your screen is off.
-  - Enable **Always-Reachable Mode** on devices that need to receive incoming calls while backgrounded (runs a lightweight persistent Foreground Service keeping the Iroh relay socket alive).
-- **Sharing Profiles (`scytale-net://` QR & JSON)**:
-  - Export any `NetworkProfile` as a scannable QR code or `scytale-net://profile?v=1&d=...` URI to quickly sync network configs between your devices.
-  - **Secret-Safe by Default**: Exporting strips `auth_secret` values and sensitive headers (`Authorization`, `X-API-Key`, `Cookie`, etc.) unless you explicitly toggle **"Include secrets"**.
+- **Always-Reachable Mode** (`Settings → Always-Reachable Mode`): Runs a lightweight persistent Foreground Service keeping the Iroh relay socket alive so calls, messages, voice notes, and group notifications arrive reliably even while Scytale is backgrounded or the screen is locked — with zero Google FCM push servers.
+- **Sharing Profiles (`scytale-net://` QR & JSON)**: Export any `NetworkProfile` as a scannable QR code or `scytale-net://profile?v=1&d=...` URI. **Secret-Safe by Default**: strips `auth_secret` values and sensitive headers (`Authorization`, `X-API-Key`, `Cookie`, etc.) unless you explicitly toggle **"Include secrets"**.
 
 ---
 
-## 8. Recommended Network Recipes
+## 10. Recommended Network Recipes & Diagnostics
 
 | Scenario | Iroh Relay Policy | Peer Discovery | Signaling Relay | Always-Reachable |
 | :--- | :--- | :--- | :--- | :--- |
@@ -437,11 +564,12 @@ Optional WebSocket relays used alongside direct QUIC dialing for best-effort sig
 | **Iroh Services Community / Private Shared Relay** | `Custom Only` (`https://<region>.shared.iroh.link`, Auth: `Iroh Services API Key`) on **both** phones | `mDNS = ON`, `Public DNS = OFF` (or Custom Pkarr) | Optional | **ON** |
 | **100% Self-Hosted Private Infrastructure** | `Custom Only` (`https://relay.yourdomain.com`, Auth: `Bearer Token`) | `mDNS = ON`, `Custom Pkarr URL` | Optional Custom WS `wss://` + headers | **ON** |
 
----
+### Troubleshooting Tips (Developer Logs & In-App Guides)
 
-## Troubleshooting Tips (Developer Logs)
-
-If a call or message fails to connect across networks, open **Settings → Developer → Developer Logs** and check:
+Open **Settings → How-To Guides** for both plain-English walkthroughs and technical references, or **Settings → Developer → Developer Logs** to inspect live `[Rust]` + `[Android]` diagnostics:
 1. **`iroh home relay connected: https://...`** — confirms your phone successfully authenticated and registered on its Home Relay.
 2. **`iroh relay ... authentication denied: ...`** — check your relay's **Auth Mode** (`None` vs `Iroh Services API Key` vs `Bearer Token`) in **Network Connections**.
-3. **`call ... dialing peer=... via relays=[...] local_relays=[...]`** — shows the exact relay URLs dialed and whether your local relay was connected. If `local_relays=[none]`, verify your active profile has an enabled relay and wait 1–2 seconds for **Live Relay Status** to show green **Connected**.
+3. **`call ... dialing peer=... via relays=[...] local_relays=[...]`** — shows exact relay URLs dialed and whether your local relay was connected.
+4. **`flushing N queued offline item(s)`** — confirms asynchronous offline messages, group items, or voice notes are draining automatically on reconnect.
+5. **`file pull authenticated transfer=...`** — confirms chunked E2EE `/scytale/file/1` transfer is streaming and verifying per-chunk AES-256-GCM tags.
+6. **`H.264 decoder started: c2.*`** — verifies hardware `MediaCodec` pipeline initialization; run **H.264 Loopback Diagnostic** in Settings to benchmark local encoder/decoder performance.

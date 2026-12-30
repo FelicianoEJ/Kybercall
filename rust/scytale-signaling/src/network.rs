@@ -21,12 +21,12 @@ use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 use tracing::{info, warn};
 use url::Url;
 
-use crate::CONTROL_ALPN;
 use crate::error::{SignalingError, SignalingResult};
 use crate::proto::WireEnvelope;
+use crate::{CONTROL_ALPN, FILE_TRANSFER_ALPN};
 
-/// Maximum wire envelope frame size on `/scytale/ctrl/1` (16 MiB, supports encrypted photos & docs).
-pub const MAX_WIRE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum wire envelope frame size on `/scytale/ctrl/1` (32 MiB, supports uncompressed inline attachments up to 24 MB).
+pub const MAX_WIRE_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Lifetime of locally minted endpoint-scoped Iroh Services relay RCAN tokens (30 days).
 const RELAY_TOKEN_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 30);
@@ -472,6 +472,17 @@ pub async fn dial_control_peer(
         .connect(peer, CONTROL_ALPN)
         .await
         .map_err(|e| SignalingError::Iroh(format!("control dial failed: {e}")))
+}
+
+/// Dials a remote peer's `/scytale/file/1` endpoint for authenticated chunked E2EE file pulls.
+pub async fn dial_file_peer(
+    endpoint: &Endpoint,
+    peer: impl Into<EndpointAddr>,
+) -> SignalingResult<Connection> {
+    endpoint
+        .connect(peer, FILE_TRANSFER_ALPN)
+        .await
+        .map_err(|e| SignalingError::Iroh(format!("file transfer dial failed: {e}")))
 }
 
 /// Converts a 32-byte persisted Ed25519 key into an `iroh::EndpointId`.

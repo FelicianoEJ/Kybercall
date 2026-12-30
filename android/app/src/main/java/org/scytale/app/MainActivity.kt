@@ -8,7 +8,7 @@ import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
-import androidx.activity.ComponentActivity
+import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -52,13 +53,17 @@ import org.scytale.app.telecom.ScytaleMessageNotifier
 import org.scytale.app.ui.call.ActiveCallScreen
 import org.scytale.app.ui.call.LoopbackDiagnosticScreen
 import org.scytale.app.ui.chat.ChatScreen
+import org.scytale.app.ui.chat.GroupChatScreen
 import org.scytale.app.ui.contacts.ContactsScreen
 import org.scytale.app.ui.network.NetworkConnectionsScreen
 import org.scytale.app.ui.onboarding.OnboardingScreen
 import org.scytale.app.ui.pairing.PairingScreen
 import org.scytale.app.ui.safety.SafetyNumberScreen
+import org.scytale.app.ui.security.BiometricLockOverlay
+import org.scytale.app.ui.security.SecuritySettingsScreen
 import org.scytale.app.ui.settings.AppearanceScreen
 import org.scytale.app.ui.settings.DeveloperLogsScreen
+import org.scytale.app.ui.settings.GuidesScreen
 import org.scytale.app.ui.settings.SettingsScreen
 import org.scytale.app.ui.theme.ScytaleBackdropBox
 import org.scytale.app.ui.theme.ScytaleCrimson
@@ -69,12 +74,13 @@ import uniffi.scytale_ffi.scytaleVersion
 
 /**
  * Deep-link target parsed from `scytale://pair?...`, `scytale-net://profile?...`,
- * or incoming encrypted chat notification taps.
+ * or incoming encrypted 1:1 / group chat notification taps.
  */
 sealed class ScytaleDeepLink {
     data class ContactPairing(val uri: String) : ScytaleDeepLink()
     data class NetworkProfileImport(val uri: String) : ScytaleDeepLink()
     data class OpenChat(val peerId: String) : ScytaleDeepLink()
+    data class OpenGroupChat(val groupId: String) : ScytaleDeepLink()
 }
 
 object ScytaleDeepLinkParser {
@@ -90,7 +96,28 @@ object ScytaleDeepLinkParser {
     }
 }
 
-class MainActivity : ComponentActivity() {
+/**
+ * Pure-Kotlin window wake & lockscreen policy for active E2EE calls (JVM unit-tested).
+ */
+object CallWindowPolicy {
+    fun shouldKeepScreenOn(
+        phase: FfiCallPhase?,
+        withVideo: Boolean,
+        localVideoEnabled: Boolean,
+        remoteVideoEnabled: Boolean,
+    ): Boolean {
+        if (phase == null || phase == FfiCallPhase.IDLE || phase == FfiCallPhase.ENDING) {
+            return false
+        }
+        return withVideo || localVideoEnabled || remoteVideoEnabled
+    }
+
+    fun shouldShowOverLockScreen(phase: FfiCallPhase?): Boolean {
+        return phase != null && phase != FfiCallPhase.IDLE && phase != FfiCallPhase.ENDING
+    }
+}
+
+class MainActivity : FragmentActivity() {
 
     private val pendingDeepLink = MutableStateFlow<ScytaleDeepLink?>(null)
 
@@ -105,11 +132,43 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
 
         val repo = (application as ScytaleApp).repository
+        // Synchronously configure keep-screen-on & lockscreen handoff flags BEFORE the first frame
+        // so answering a call from IncomingCallActivity / CallStyle notification over a locked screen
+        // never briefly dims or gets pushed behind keyguard.
+        applyCallWindowFlags(repo.activeCall.value)
 
         setContent {
             val themeConfig by repo.themeStore.config.collectAsState()
+            val securityConfig by repo.securityStore.config.collectAsState()
+            val isAppLocked by repo.isAppLocked.collectAsState()
+            val activeCall by repo.activeCall.collectAsState()
             val wallpaperVersion by repo.themeStore.wallpaperVersion.collectAsState()
             var wallpaperBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+
+            // Enforce FLAG_SECURE whenever screenshot protection or biometric vault lock is active
+            val shouldBlockCapture = securityConfig.blockScreenshots || isAppLocked
+            LaunchedEffect(shouldBlockCapture) {
+                if (shouldBlockCapture) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
+            // Reactively maintain FLAG_KEEP_SCREEN_ON & lockscreen visibility across call transitions
+            val keepScreenOn = CallWindowPolicy.shouldKeepScreenOn(
+                phase = activeCall?.phase,
+                withVideo = activeCall?.withVideo == true,
+                localVideoEnabled = activeCall?.videoEnabled == true,
+                remoteVideoEnabled = activeCall?.remoteVideoEnabled == true,
+            )
+            val showOverLockScreen = CallWindowPolicy.shouldShowOverLockScreen(activeCall?.phase)
+            LaunchedEffect(keepScreenOn, showOverLockScreen) {
+                applyCallWindowFlags(
+                    keepScreenOn = keepScreenOn,
+                    showOverLockScreen = showOverLockScreen,
+                )
+            }
 
             val isLight = themeConfig.surfaceMode == SurfaceMode.LIGHT
             LaunchedEffect(isLight) {
@@ -148,6 +207,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyCallWindowFlags(call: uniffi.scytale_ffi.FfiCallStateEvent?) {
+        applyCallWindowFlags(
+            keepScreenOn = CallWindowPolicy.shouldKeepScreenOn(
+                phase = call?.phase,
+                withVideo = call?.withVideo == true,
+                localVideoEnabled = call?.videoEnabled == true,
+                remoteVideoEnabled = call?.remoteVideoEnabled == true,
+            ),
+            showOverLockScreen = CallWindowPolicy.shouldShowOverLockScreen(call?.phase),
+        )
+    }
+
+    private fun applyCallWindowFlags(keepScreenOn: Boolean, showOverLockScreen: Boolean) {
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(showOverLockScreen)
+            setTurnScreenOn(showOverLockScreen)
+        } else {
+            @Suppress("DEPRECATION")
+            if (showOverLockScreen) {
+                window.addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            } else {
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            }
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         (application as ScytaleApp).repository.setAppInForeground(true)
@@ -162,6 +259,8 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntent(intent)
+        val repo = (application as ScytaleApp).repository
+        applyCallWindowFlags(repo.activeCall.value)
     }
 
     override fun onUserLeaveHint() {
@@ -179,6 +278,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        val groupId = intent?.getStringExtra(ScytaleMessageNotifier.EXTRA_OPEN_GROUP_ID)
+            ?.takeIf { it.isNotBlank() }
+        if (groupId != null) {
+            pendingDeepLink.value = ScytaleDeepLink.OpenGroupChat(groupId)
+            return
+        }
         val chatPeerId = intent?.getStringExtra(ScytaleMessageNotifier.EXTRA_OPEN_CHAT_PEER_ID)
             ?.takeIf { it.isNotBlank() }
         if (chatPeerId != null) {
@@ -218,9 +323,13 @@ private fun ScytaleRootHost(
     val initialized by repo.initialized.collectAsState()
     val initError by repo.initError.collectAsState()
     val onboardingComplete by repo.onboardingComplete.collectAsState()
+    val isAppLocked by repo.isAppLocked.collectAsState()
+    val isWiping by repo.isWiping.collectAsState()
+    val securityConfig by repo.securityStore.config.collectAsState()
     val alwaysReachable by repo.alwaysReachable.collectAsState()
     val localIdentity by repo.localIdentity.collectAsState()
     val contacts by repo.contacts.collectAsState()
+    val groups by repo.groups.collectAsState()
     val callHistory by repo.callHistory.collectAsState()
     val networkProfiles by repo.networkProfiles.collectAsState()
     val activeProfile by repo.activeProfile.collectAsState()
@@ -271,24 +380,42 @@ private fun ScytaleRootHost(
     }
 
     if (!onboardingComplete) {
-        OnboardingScreen(
-            localIdentity = localIdentity,
-            strongBoxSupported = repo.keystoreVault.isStrongBoxSupported(),
-            onComplete = { name, reachable -> repo.completeOnboarding(name, reachable) }
-        )
+        Box(modifier = Modifier.fillMaxSize()) {
+            OnboardingScreen(
+                localIdentity = localIdentity,
+                strongBoxSupported = repo.keystoreVault.isStrongBoxSupported(),
+                onComplete = { name, reachable -> repo.completeOnboarding(name, reachable) }
+            )
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(16.dp)
+            )
+        }
         return
     }
 
     val navController = rememberNavController()
 
-    // Route incoming scytale://, scytale-net://, or chat notification taps automatically
-    LaunchedEffect(deepLink, contacts) {
+    // Route incoming scytale://, scytale-net://, or 1:1 / group chat notification taps automatically
+    LaunchedEffect(deepLink, contacts, groups) {
         when (val link = deepLink) {
             is ScytaleDeepLink.ContactPairing -> navController.navigate("pairing")
             is ScytaleDeepLink.NetworkProfileImport -> navController.navigate("network")
             is ScytaleDeepLink.OpenChat -> {
                 if (contacts.any { it.peerId == link.peerId }) {
                     navController.navigate("chat/${link.peerId}") {
+                        launchSingleTop = true
+                    }
+                    onConsumeDeepLink()
+                }
+            }
+            is ScytaleDeepLink.OpenGroupChat -> {
+                if (groups.any { it.groupId == link.groupId }) {
+                    navController.navigate("group/${link.groupId}") {
                         launchSingleTop = true
                     }
                     onConsumeDeepLink()
@@ -303,6 +430,9 @@ private fun ScytaleRootHost(
     val videoSettings by repo.videoSettings.collectAsState()
     val chatSummaries by repo.chatSummaries.collectAsState()
     val chatMessagesByPeer by repo.chatMessagesByPeer.collectAsState()
+    val groupMessagesById by repo.groupMessagesById.collectAsState()
+    val mediaConfig by repo.mediaStore.config.collectAsState()
+    val fileTransferProgress by repo.fileTransferProgress.collectAsState()
     val logConfig by repo.logStore.config.collectAsState()
     val logEntries by repo.logStore.entries.collectAsState()
     val logDiskSizeBytes by repo.logStore.diskSizeBytes.collectAsState()
@@ -313,11 +443,18 @@ private fun ScytaleRootHost(
             composable("contacts") {
                 ContactsScreen(
                     contacts = contacts,
+                    groups = groups,
                     chatSummaries = chatSummaries,
                     callHistory = callHistory,
                     activeProfile = activeProfile,
                     identityAlert = identityAlert,
                     onOpenChat = { contact -> navController.navigate("chat/${contact.peerId}") },
+                    onOpenGroup = { group -> navController.navigate("group/${group.groupId}") },
+                    onCreateGroup = { name, memberPeerIds ->
+                        repo.createGroup(name, memberPeerIds) { created ->
+                            navController.navigate("group/${created.groupId}")
+                        }
+                    },
                     onVoiceCall = { repo.startOutgoingCall(it, withVideo = false) },
                     onVideoCall = { repo.startOutgoingCall(it, withVideo = true) },
                     onOpenSafetyNumber = { peerId -> navController.navigate("safety/$peerId") },
@@ -343,18 +480,70 @@ private fun ScytaleRootHost(
                     ChatScreen(
                         contact = contact,
                         messages = chatMessagesByPeer[peerId].orEmpty(),
+                        mediaConfig = mediaConfig,
+                        fileTransferProgress = fileTransferProgress,
+                        voicePlayer = repo.voicePlayer,
                         onLoadMessages = { repo.loadChatMessages(peerId) },
                         onMarkRead = { repo.markChatRead(peerId) },
                         onSendMessage = { text -> repo.sendChatMessage(peerId, text) },
-                        onSendAttachment = { caption, fileName, mimeType, bytes ->
-                            repo.sendChatAttachment(peerId, caption, fileName, mimeType, bytes)
+                        onSendAttachment = { caption, fileName, mimeType, bytes, voiceDurMs ->
+                            repo.sendChatAttachment(peerId, caption, fileName, mimeType, bytes, voiceDurMs)
                         },
+                        onSendFileFromPath = { caption, fileName, mimeType, stagedPath, previewJpeg ->
+                            repo.sendChatFileFromPath(peerId, caption, fileName, mimeType, stagedPath, previewJpeg)
+                        },
+                        onDownloadFileTransfer = { transferId -> repo.downloadFileTransfer(transferId) },
                         onLoadAttachment = { msgId -> repo.loadChatAttachment(msgId) },
                         onExportAttachment = { msgId -> repo.exportAttachmentToShareUri(msgId) },
+                        onSaveAttachmentToDevice = { msgId -> repo.saveAttachmentToDevice(msgId, isGroup = false) },
                         onRetryMessage = { msgId -> repo.retryChatMessage(peerId, msgId) },
                         onVoiceCall = { repo.startOutgoingCall(contact, withVideo = false) },
                         onVideoCall = { repo.startOutgoingCall(contact, withVideo = true) },
                         onOpenSafetyNumber = { navController.navigate("safety/$peerId") },
+                        onBack = { navController.popBackStack() }
+                    )
+                }
+            }
+
+            composable(
+                route = "group/{groupId}",
+                arguments = listOf(navArgument("groupId") { type = NavType.StringType })
+            ) { entry ->
+                val groupId = entry.arguments?.getString("groupId").orEmpty()
+                DisposableEffect(groupId) {
+                    repo.setActiveGroup(groupId)
+                    onDispose { repo.setActiveGroup(null) }
+                }
+                val group = groups.firstOrNull { it.groupId == groupId }
+                if (group != null) {
+                    GroupChatScreen(
+                        group = group,
+                        contacts = contacts,
+                        messages = groupMessagesById[groupId].orEmpty(),
+                        mediaConfig = mediaConfig,
+                        fileTransferProgress = fileTransferProgress,
+                        voicePlayer = repo.voicePlayer,
+                        onLoadMessages = { repo.loadGroupMessages(groupId) },
+                        onMarkRead = { repo.markGroupRead(groupId) },
+                        onSendMessage = { text -> repo.sendGroupMessage(groupId, text) },
+                        onSendAttachment = { caption, fileName, mimeType, bytes, voiceDurMs ->
+                            repo.sendGroupAttachment(groupId, caption, fileName, mimeType, bytes, voiceDurMs)
+                        },
+                        onSendFileFromPath = { caption, fileName, mimeType, stagedPath, previewJpeg ->
+                            repo.sendGroupFileFromPath(groupId, caption, fileName, mimeType, stagedPath, previewJpeg)
+                        },
+                        onDownloadFileTransfer = { transferId -> repo.downloadFileTransfer(transferId) },
+                        onLoadAttachment = { msgId -> repo.loadGroupAttachment(msgId) },
+                        onExportAttachment = { msgId -> repo.exportGroupAttachmentToShareUri(msgId) },
+                        onSaveAttachmentToDevice = { msgId -> repo.saveAttachmentToDevice(msgId, isGroup = true) },
+                        onRetryMessage = { msgId -> repo.retryGroupMessage(groupId, msgId) },
+                        onRenameGroup = { newName -> repo.renameGroup(groupId, newName) },
+                        onAddMember = { peerId -> repo.addGroupMember(groupId, peerId) },
+                        onLeaveGroup = {
+                            repo.leaveGroup(groupId) {
+                                navController.popBackStack()
+                            }
+                        },
                         onBack = { navController.popBackStack() }
                     )
                 }
@@ -440,11 +629,47 @@ private fun ScytaleRootHost(
                 )
             }
 
+            composable("security") {
+                SecuritySettingsScreen(
+                    config = securityConfig,
+                    strongBoxSupported = repo.keystoreVault.isStrongBoxSupported(),
+                    isWiping = isWiping,
+                    onUpdateConfig = { transform -> repo.securityStore.update(transform) },
+                    onLockNow = { repo.lockNow() },
+                    onExecuteSelfDestruct = { repo.executeSelfDestructWipe("manual") },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable("storage_media") {
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                org.scytale.app.ui.settings.StorageMediaSettingsScreen(
+                    config = mediaConfig,
+                    onMeasureStorage = { repo.mediaStore.measureStorageUsage(ctx) },
+                    onUpdateConfig = { transform -> repo.updateMediaConfig(transform) },
+                    onShredExportCacheNow = { repo.shredExportCacheNow() },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable("guides") {
+                GuidesScreen(
+                    onOpenNetworkConnections = { navController.navigate("network") },
+                    onOpenSecuritySettings = { navController.navigate("security") },
+                    onOpenStorageMedia = { navController.navigate("storage_media") },
+                    onOpenAppearance = { navController.navigate("appearance") },
+                    onOpenDeveloperLogs = { navController.navigate("devlogs") },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
             composable("settings") {
                 SettingsScreen(
                     localIdentity = localIdentity,
                     activeProfile = activeProfile,
                     themeConfig = themeConfig,
+                    securityConfig = securityConfig,
+                    mediaConfig = mediaConfig,
                     alwaysReachable = alwaysReachable,
                     strongBoxSupported = repo.keystoreVault.isStrongBoxSupported(),
                     rustVersion = remember { runCatching { scytaleVersion() }.getOrDefault("1.0.0") },
@@ -452,6 +677,9 @@ private fun ScytaleRootHost(
                     logDiskSizeBytes = logDiskSizeBytes,
                     onUpdateDisplayName = { repo.updateDisplayName(it) },
                     onToggleAlwaysReachable = { repo.setAlwaysReachable(it) },
+                    onOpenSecuritySettings = { navController.navigate("security") },
+                    onOpenStorageMedia = { navController.navigate("storage_media") },
+                    onOpenGuides = { navController.navigate("guides") },
                     onOpenAppearance = { navController.navigate("appearance") },
                     onOpenNetworkConnections = { navController.navigate("network") },
                     onOpenDeveloperLogs = { navController.navigate("devlogs") },
@@ -510,6 +738,12 @@ private fun ScytaleRootHost(
                 onDetachRemoteSurface = { repo.detachRemoteVideoSurface() },
                 onCameraFrame = { repo.submitCameraFrame(it) },
                 onHangupImmediate = { repo.hangupImmediate(liveCall.callId) }
+            )
+        } else if (isAppLocked) {
+            BiometricLockOverlay(
+                securityConfig = securityConfig,
+                onUnlocked = { repo.unlockApp() },
+                onFailedAttempt = { repo.recordFailedUnlock() }
             )
         }
 

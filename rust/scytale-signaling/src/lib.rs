@@ -5,11 +5,13 @@ pub mod error;
 pub mod network;
 pub mod nostr;
 
+#[allow(clippy::large_enum_variant)]
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/scytale.v1.rs"));
 }
 
 pub const CONTROL_ALPN: &[u8] = b"/scytale/ctrl/1";
+pub const FILE_TRANSFER_ALPN: &[u8] = b"/scytale/file/1";
 
 pub use contact_card::{ParsedContactCard, export_contact_card_uri, parse_contact_card_uri};
 pub use error::{SignalingError, SignalingResult};
@@ -18,7 +20,7 @@ pub use network::install_android_jni_context;
 pub use network::{
     EndpointProbeResult, MAX_WIRE_FRAME_BYTES, RelayConnectionStatus, build_iroh_endpoint,
     build_relay_config, build_ws_client_request, default_relay_urls, dial_control_peer,
-    endpoint_id_from_bytes, hot_reload_iroh_relays, hot_reload_network_profile,
+    dial_file_peer, endpoint_id_from_bytes, hot_reload_iroh_relays, hot_reload_network_profile,
     install_rustls_ring_provider, mint_iroh_services_relay_token, probe_endpoint_url,
     probe_endpoint_url_with_options, recv_wire_envelope, relay_mode_from_policy,
     send_wire_envelope, snapshot_relay_statuses,

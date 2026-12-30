@@ -2,11 +2,17 @@
 //! Signal Safety Numbers, RFC 9605 SFrame media encryption, and QUIC↔Signal channel binding.
 
 pub mod error;
+pub mod file_cipher;
 pub mod identity;
 pub mod media_cipher;
 pub mod safety_number;
 
 pub use error::{CryptoError, CryptoResult};
+pub use file_cipher::{
+    DEFAULT_FILE_CHUNK_SIZE, FILE_AUTH_TAG_LEN, FileEncryptionMaterial, build_chunk_aad,
+    compute_file_pull_mac, decrypt_file_chunk, derive_chunk_nonce, encrypt_file_chunk,
+    sha256_digest, verify_file_pull_mac,
+};
 pub use identity::{
     DEFAULT_DEVICE_ID, GeneratedLocalIdentity, build_pre_key_bundle, generate_kyber_pre_key,
     generate_local_identity, generate_one_time_pre_keys, generate_signed_pre_key,

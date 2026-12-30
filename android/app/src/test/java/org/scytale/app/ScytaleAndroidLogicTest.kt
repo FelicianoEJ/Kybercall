@@ -460,4 +460,205 @@ class ScytaleAndroidLogicTest {
         assertTrue(org.scytale.app.telecom.ChatNotificationFormat.shouldNotify(true, "peer-b", "peer-a"))
         assertEquals(false, org.scytale.app.telecom.ChatNotificationFormat.shouldNotify(true, "peer-a", "peer-a"))
     }
+
+    @Test
+    fun securityPolicyEvaluatorEnforcesLockTimeoutsFailedAttemptsAndInactivityWipe() {
+        val base = org.scytale.app.security.ScytaleSecurityConfig(
+            biometricLockEnabled = true,
+            autoLockTimeoutSeconds = 60,
+            maxFailedUnlocksBeforeWipe = 5,
+            inactivityWipeDays = 7,
+            lastUnlockedAtMs = 1_000_000L,
+            lastBackgroundedAtMs = 1_010_000L,
+        )
+        assertTrue(org.scytale.app.security.SecurityPolicyEvaluator.shouldLockOnColdStart(base))
+        // 30s elapsed < 60s timeout -> stay unlocked
+        assertEquals(false, org.scytale.app.security.SecurityPolicyEvaluator.shouldLockOnResume(base, 1_040_000L))
+        // 60s elapsed >= 60s timeout -> lock
+        assertTrue(org.scytale.app.security.SecurityPolicyEvaluator.shouldLockOnResume(base, 1_070_000L))
+        // Immediate timeout (0s) always locks on resume
+        assertTrue(
+            org.scytale.app.security.SecurityPolicyEvaluator.shouldLockOnResume(
+                base.copy(autoLockTimeoutSeconds = 0),
+                1_010_001L
+            )
+        )
+        assertEquals("Immediate", org.scytale.app.security.SecurityPolicyEvaluator.formatAutoLockLabel(0))
+        assertEquals("30s", org.scytale.app.security.SecurityPolicyEvaluator.formatAutoLockLabel(30))
+        assertEquals("5 min", org.scytale.app.security.SecurityPolicyEvaluator.formatAutoLockLabel(300))
+
+        // Failed unlock wipe threshold
+        assertEquals(false, org.scytale.app.security.SecurityPolicyEvaluator.shouldAutoWipeForFailedUnlocks(base, 4))
+        assertTrue(org.scytale.app.security.SecurityPolicyEvaluator.shouldAutoWipeForFailedUnlocks(base, 5))
+        assertEquals(
+            false,
+            org.scytale.app.security.SecurityPolicyEvaluator.shouldAutoWipeForFailedUnlocks(
+                base.copy(maxFailedUnlocksBeforeWipe = 0),
+                99
+            )
+        )
+
+        // Inactivity dead-man switch (7 days)
+        val sevenDaysMs = 7L * 24L * 60L * 60L * 1_000L
+        assertEquals(
+            false,
+            org.scytale.app.security.SecurityPolicyEvaluator.shouldAutoWipeForInactivity(
+                base,
+                1_010_000L + sevenDaysMs - 1L
+            )
+        )
+        assertTrue(
+            org.scytale.app.security.SecurityPolicyEvaluator.shouldAutoWipeForInactivity(
+                base,
+                1_010_000L + sevenDaysMs
+            )
+        )
+
+        // Forensic file shredder deletes regular files & nested directories completely
+        val tmpDir = java.io.File(System.getProperty("java.io.tmpdir"), "scytale-shred-test-${System.nanoTime()}")
+        tmpDir.mkdirs()
+        val secretFile = java.io.File(tmpDir, "vault.sqlite")
+        secretFile.writeBytes(ByteArray(4096) { 0x5A.toByte() })
+        assertTrue(secretFile.exists())
+        org.scytale.app.security.ScytaleSelfDestruct.secureOverwriteAndDelete(tmpDir)
+        assertEquals(false, secretFile.exists())
+        assertEquals(false, tmpDir.exists())
+    }
+
+    @Test
+    fun voiceNoteHelpersAndGroupNotificationIdsAreWellFormed() {
+        assertTrue(org.scytale.app.ui.chat.ChatAttachmentHelpers.isAudioMime("audio/mp4"))
+        assertTrue(org.scytale.app.ui.chat.ChatAttachmentHelpers.isAudioMime("AUDIO/OGG"))
+        assertEquals(false, org.scytale.app.ui.chat.ChatAttachmentHelpers.isAudioMime("image/jpeg"))
+        assertEquals("0:00", org.scytale.app.ui.chat.ChatAttachmentHelpers.formatDurationMs(0L))
+        assertEquals("0:15", org.scytale.app.ui.chat.ChatAttachmentHelpers.formatDurationMs(14_600L))
+        assertEquals("2:05", org.scytale.app.ui.chat.ChatAttachmentHelpers.formatDurationMs(125_000L))
+
+        assertEquals(
+            "\uD83C\uDF99\uFE0F Voice note (0:14)",
+            org.scytale.app.telecom.ChatNotificationFormat.formatPreviewText(
+                body = "",
+                attachmentName = "voice_note.m4a",
+                attachmentMime = "audio/mp4",
+                voiceDurationMs = 14_200,
+            )
+        )
+
+        val gid = org.scytale.app.telecom.ChatNotificationFormat.notificationIdForGroup("group-ops-1")
+        val pid = org.scytale.app.telecom.ChatNotificationFormat.notificationIdForPeer("group-ops-1")
+        assertTrue(gid >= 65_000 && gid < 120_000)
+        assertTrue(gid != pid)
+    }
+
+    @Test
+    fun callWindowPolicyKeepsScreenOnForVideoCallsAndAllowsSleepForVoiceOnly() {
+        // Idle / null / ending never keep screen awake or show over lockscreen
+        assertEquals(false, CallWindowPolicy.shouldKeepScreenOn(null, true, true, true))
+        assertEquals(false, CallWindowPolicy.shouldKeepScreenOn(uniffi.scytale_ffi.FfiCallPhase.IDLE, true, true, true))
+        assertEquals(false, CallWindowPolicy.shouldKeepScreenOn(uniffi.scytale_ffi.FfiCallPhase.ENDING, true, true, true))
+        assertEquals(false, CallWindowPolicy.shouldShowOverLockScreen(null))
+        assertEquals(false, CallWindowPolicy.shouldShowOverLockScreen(uniffi.scytale_ffi.FfiCallPhase.IDLE))
+
+        // Active / dialing / ringing / connecting video calls keep screen on (even if local camera muted)
+        assertTrue(CallWindowPolicy.shouldKeepScreenOn(uniffi.scytale_ffi.FfiCallPhase.DIALING, true, true, false))
+        assertTrue(CallWindowPolicy.shouldKeepScreenOn(uniffi.scytale_ffi.FfiCallPhase.RINGING, true, false, false))
+        assertTrue(CallWindowPolicy.shouldKeepScreenOn(uniffi.scytale_ffi.FfiCallPhase.CONNECTING_MEDIA, true, true, true))
+        assertTrue(CallWindowPolicy.shouldKeepScreenOn(uniffi.scytale_ffi.FfiCallPhase.ACTIVE, true, false, true))
+        assertTrue(CallWindowPolicy.shouldShowOverLockScreen(uniffi.scytale_ffi.FfiCallPhase.ACTIVE))
+
+        // Voice-only calls let screen turn off naturally while still allowing lockscreen visibility
+        assertEquals(false, CallWindowPolicy.shouldKeepScreenOn(uniffi.scytale_ffi.FfiCallPhase.ACTIVE, false, false, false))
+        assertTrue(CallWindowPolicy.shouldShowOverLockScreen(uniffi.scytale_ffi.FfiCallPhase.ACTIVE))
+    }
+
+    @Test
+    fun mediaPolicyEvaluatorResolvesPeerHintsAndAutoDownloadThresholds() {
+        val eval = org.scytale.app.media.MediaPolicyEvaluator
+        val std = org.scytale.app.media.PhotoSendQuality.STANDARD
+        val hd = org.scytale.app.media.PhotoSendQuality.HIGH
+        val orig = org.scytale.app.media.PhotoSendQuality.ORIGINAL
+
+        // Respect peer hints OFF -> always preserves local default
+        val ignored = eval.resolveEffectivePhotoQuality(orig, peerWireHint = 1, respectPeerHint = false)
+        assertEquals(orig, ignored.quality)
+        assertEquals(false, ignored.influencedByPeerHint)
+        assertNull(ignored.hintBanner)
+
+        // Peer prefers Standard (1) -> downshifts HD/Original to Standard
+        val downToStd = eval.resolveEffectivePhotoQuality(orig, peerWireHint = 1, respectPeerHint = true)
+        assertEquals(std, downToStd.quality)
+        assertTrue(downToStd.influencedByPeerHint)
+
+        // Peer prefers HD (2) -> caps Original at HD, leaves Standard intact
+        val capHd = eval.resolveEffectivePhotoQuality(orig, peerWireHint = 2, respectPeerHint = true)
+        assertEquals(hd, capHd.quality)
+        assertTrue(capHd.influencedByPeerHint)
+        val keepStd = eval.resolveEffectivePhotoQuality(std, peerWireHint = 2, respectPeerHint = true)
+        assertEquals(std, keepStd.quality)
+        assertEquals(false, keepStd.influencedByPeerHint)
+
+        // Peer prefers Original (3) -> upgrades Standard/HD to Original
+        val upOrig = eval.resolveEffectivePhotoQuality(std, peerWireHint = 3, respectPeerHint = true)
+        assertEquals(orig, upOrig.quality)
+        assertTrue(upOrig.influencedByPeerHint)
+
+        // Wi-Fi vs Cellular auto-download policy
+        val cfg = org.scytale.app.media.ScytaleMediaConfig(
+            autoDownloadWifiMb = 25,
+            autoDownloadCellularMb = 5,
+        )
+        val mb = 1024L * 1024L
+        assertTrue(eval.shouldAutoDownload(25L * mb, isUnmeteredWifi = true, config = cfg))
+        assertEquals(false, eval.shouldAutoDownload(26L * mb, isUnmeteredWifi = true, config = cfg))
+        assertTrue(eval.shouldAutoDownload(5L * mb, isUnmeteredWifi = false, config = cfg))
+        assertEquals(false, eval.shouldAutoDownload(6L * mb, isUnmeteredWifi = false, config = cfg))
+        // Limit = 0 means Always ask
+        assertEquals(
+            false,
+            eval.shouldAutoDownload(1024L, isUnmeteredWifi = false, config = cfg.copy(autoDownloadCellularMb = 0))
+        )
+        assertEquals("Always ask", eval.formatAutoDownloadLabel(0))
+        assertEquals("Up to 25 MB", eval.formatAutoDownloadLabel(25))
+    }
+
+    @Test
+    fun jpegExifStripperRemovesApp1App13ComLosslesslyWhilePreservingPixelsAndIcc() {
+        fun seg(markerByte: Int, payload: ByteArray): ByteArray {
+            val len = payload.size + 2
+            return byteArrayOf(
+                0xFF.toByte(),
+                markerByte.toByte(),
+                ((len ushr 8) and 0xFF).toByte(),
+                (len and 0xFF).toByte(),
+            ) + payload
+        }
+
+        val soi = byteArrayOf(0xFF.toByte(), 0xD8.toByte())
+        val app0 = seg(0xE0, byteArrayOf(0x4A, 0x46, 0x49, 0x46, 0x00)) // JFIF (keep)
+        val app1Exif = seg(0xE1, "Exif\u0000\u0000GPS=37.42,-122.08".toByteArray()) // EXIF (strip)
+        val app2Icc = seg(0xE2, "ICC_PROFILE".toByteArray()) // ICC color profile (keep)
+        val app13Iptc = seg(0xED, "Photoshop 3.0".toByteArray()) // IPTC (strip)
+        val com = seg(0xFE, "Secret camera note".toByteArray()) // Comment (strip)
+        val sosAndScan = byteArrayOf(
+            0xFF.toByte(), 0xDA.toByte(),
+            0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+            0x11, 0x22, 0x33, 0x44, 0x55,
+            0xFF.toByte(), 0xD9.toByte(),
+        )
+
+        val fullJpeg = soi + app0 + app1Exif + app2Icc + app13Iptc + com + sosAndScan
+        val stripped = org.scytale.app.media.JpegExifStripper.stripLossless(fullJpeg)
+        val expected = soi + app0 + app2Icc + sosAndScan
+
+        assertTrue(expected.contentEquals(stripped))
+        val text = String(stripped, Charsets.ISO_8859_1)
+        assertEquals(false, text.contains("GPS="))
+        assertEquals(false, text.contains("Photoshop"))
+        assertEquals(false, text.contains("Secret camera"))
+        assertTrue(text.contains("ICC_PROFILE"))
+
+        // Non-JPEG payloads (e.g. PNG header) are returned completely untouched
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02)
+        assertTrue(pngBytes.contentEquals(org.scytale.app.media.JpegExifStripper.stripLossless(pngBytes)))
+    }
 }

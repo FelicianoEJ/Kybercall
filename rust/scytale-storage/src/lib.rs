@@ -10,8 +10,9 @@ pub mod vault;
 pub use error::{StorageError, StorageResult};
 pub use models::{
     CallLogRecord, ChatAttachmentRecord, ChatDeliveryState, ChatMessageRecord, ChatThreadSummary,
-    ContactRecord, DiscoveryConfig, HttpHeaderEntry, IrohRelayPolicy, LocalDeviceRecord,
-    NetworkProfile, RelayAuthMode, RelayServer, SignalingBackendKind, SignalingEndpoint,
+    ContactRecord, DiscoveryConfig, FileTransferRecord, FileTransferStatus, GroupChatRecord,
+    GroupMessageRecord, HttpHeaderEntry, IrohRelayPolicy, LocalDeviceRecord, NetworkProfile,
+    PendingDeliveryRecord, RelayAuthMode, RelayServer, SignalingBackendKind, SignalingEndpoint,
     TrustState,
 };
 pub use signal_store::SignalStoreHandles;
@@ -367,5 +368,178 @@ mod tests {
             socks5_proxy: None,
         };
         assert!(bad_auth.validate().is_err());
+    }
+
+    #[test]
+    fn group_chat_voice_duration_and_pending_queue_storage_roundtrip() {
+        let vault = ScytaleVault::open_in_memory(&[0x77; 32]).expect("vault");
+
+        // 1:1 voice note duration roundtrip + formatted summary preview
+        let att = ChatAttachmentRecord {
+            message_id: "vn-1".into(),
+            file_name: "voice_note.m4a".into(),
+            mime_type: "audio/mp4".into(),
+            size_bytes: 1234,
+            voice_duration_ms: Some(14_600),
+            data: vec![0xAA; 16],
+        };
+        vault.insert_chat_attachment(&att).expect("insert att");
+        vault
+            .insert_chat_message(&ChatMessageRecord {
+                message_id: "vn-1".into(),
+                peer_id: "peer-bob".into(),
+                outgoing: false,
+                text_utf8: String::new(),
+                sent_at_ms: 1000,
+                delivery_state: ChatDeliveryState::Delivered,
+                read_at_ms: None,
+                attachment_name: Some("voice_note.m4a".into()),
+                attachment_mime: Some("audio/mp4".into()),
+                attachment_size: Some(1234),
+                voice_duration_ms: Some(14_600),
+                file_transfer_id: None,
+                file_transfer_status: None,
+                file_preview_jpeg: None,
+            })
+            .expect("insert msg");
+        let loaded_att = vault
+            .get_chat_attachment("vn-1")
+            .expect("get att")
+            .expect("present");
+        assert_eq!(loaded_att.voice_duration_ms, Some(14_600));
+        let summaries = vault.list_chat_summaries().expect("summaries");
+        assert_eq!(summaries[0].last_message, "🎙️ Voice note (0:15)");
+
+        // Group creation, messages, unread counts, and pending delivery queue
+        vault
+            .upsert_group(
+                "grp-1",
+                "Field Ops",
+                &["peer-bob".into(), "peer-carol".into()],
+                2000,
+            )
+            .expect("upsert group");
+        vault
+            .insert_group_message(&GroupMessageRecord {
+                message_id: "gmsg-1".into(),
+                group_id: "grp-1".into(),
+                sender_peer_id: "peer-bob".into(),
+                sender_alias: "Bob".into(),
+                outgoing: false,
+                text_utf8: "All clear".into(),
+                sent_at_ms: 2100,
+                delivery_state: ChatDeliveryState::Delivered,
+                read_at_ms: None,
+                attachment_name: None,
+                attachment_mime: None,
+                attachment_size: None,
+                voice_duration_ms: None,
+                file_transfer_id: None,
+                file_transfer_status: None,
+                file_preview_jpeg: None,
+            })
+            .expect("insert group msg");
+
+        let groups = vault.list_groups().expect("list groups");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Field Ops");
+        assert_eq!(groups[0].member_peer_ids.len(), 2);
+        assert_eq!(groups[0].unread_count, 1);
+        assert_eq!(groups[0].last_message, "Bob: All clear");
+
+        vault.mark_group_read("grp-1", 2200).expect("mark read");
+        assert_eq!(
+            vault.get_group("grp-1").expect("get").expect("some").unread_count,
+            0
+        );
+
+        // Chunked E2EE file transfer metadata roundtrip & COALESCE chat join
+        vault
+            .insert_chat_message(&ChatMessageRecord {
+                message_id: "ft-msg-1".into(),
+                peer_id: "peer-bob".into(),
+                outgoing: false,
+                text_utf8: String::new(),
+                sent_at_ms: 2500,
+                delivery_state: ChatDeliveryState::Delivered,
+                read_at_ms: None,
+                attachment_name: None,
+                attachment_mime: None,
+                attachment_size: None,
+                voice_duration_ms: None,
+                file_transfer_id: None,
+                file_transfer_status: None,
+                file_preview_jpeg: None,
+            })
+            .expect("insert ft msg");
+        vault
+            .upsert_file_transfer(&FileTransferRecord {
+                transfer_id: "tx-1".into(),
+                message_id: "ft-msg-1".into(),
+                peer_id: "peer-bob".into(),
+                group_id: None,
+                outgoing: false,
+                file_name: "raw_photo.png".into(),
+                mime_type: "image/png".into(),
+                total_bytes: 12_500_000,
+                chunk_size: 262_144,
+                total_chunks: 48,
+                completed_chunks: 0,
+                file_key: [0x11; 32],
+                file_nonce: [0x22; 12],
+                file_sha256: [0x33; 32],
+                preview_jpeg: Some(vec![0xFF, 0xD8, 0xFF]),
+                status: FileTransferStatus::Offered,
+                created_at_ms: 2500,
+            })
+            .expect("upsert ft");
+        let joined = vault
+            .get_chat_message("ft-msg-1")
+            .expect("get")
+            .expect("present");
+        assert_eq!(joined.attachment_name.as_deref(), Some("raw_photo.png"));
+        assert_eq!(joined.attachment_size, Some(12_500_000));
+        assert_eq!(joined.file_transfer_id.as_deref(), Some("tx-1"));
+        assert_eq!(joined.file_transfer_status.as_deref(), Some("offered"));
+        assert_eq!(joined.file_preview_jpeg.as_deref(), Some(&[0xFF, 0xD8, 0xFF][..]));
+        vault
+            .update_file_transfer_progress("tx-1", 48, FileTransferStatus::Completed)
+            .expect("update progress");
+        let ft_done = vault.get_file_transfer("tx-1").expect("get").expect("some");
+        assert_eq!(ft_done.completed_chunks, 48);
+        assert_eq!(ft_done.status, FileTransferStatus::Completed);
+
+        // Offline pending queue deduplicates per (peer, message_id)
+        vault
+            .enqueue_pending_delivery("peer-carol", "gmsg-2", Some("grp-1"), 2300)
+            .expect("enqueue 1");
+        vault
+            .enqueue_pending_delivery("peer-carol", "gmsg-2", Some("grp-1"), 2301)
+            .expect("enqueue dup");
+        assert_eq!(
+            vault
+                .list_pending_deliveries_for_peer("peer-carol")
+                .expect("list")
+                .len(),
+            1
+        );
+        assert_eq!(
+            vault
+                .count_pending_deliveries_for_message("gmsg-2")
+                .expect("count"),
+            1
+        );
+        vault
+            .remove_pending_delivery("peer-carol", "gmsg-2")
+            .expect("remove");
+        assert!(
+            vault
+                .list_pending_deliveries_for_peer("peer-carol")
+                .expect("list after")
+                .is_empty()
+        );
+
+        vault.delete_group("grp-1").expect("delete group");
+        assert!(vault.list_groups().expect("empty").is_empty());
     }
 }

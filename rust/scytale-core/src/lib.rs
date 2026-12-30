@@ -7,11 +7,14 @@ pub mod error;
 pub mod events;
 pub mod logging;
 
-pub use engine::ScytaleCore;
+pub use engine::{
+    INLINE_ATTACHMENT_THRESHOLD_BYTES, MAX_CHAT_ATTACHMENT_BYTES, MAX_CHUNKED_FILE_BYTES,
+    ScytaleCore,
+};
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    CallNetworkMetrics, CallPhase, CallStateSnapshot, CoreEventSink, IncomingCallOffer, LogLevel,
-    LogRecord, NoopEventSink,
+    CallNetworkMetrics, CallPhase, CallStateSnapshot, CoreEventSink, FileTransferProgressEvent,
+    IncomingCallOffer, LogLevel, LogRecord, NoopEventSink,
 };
 pub use logging::{current_global_log_level, init_tracing_bridge, set_global_log_level};
 
@@ -486,6 +489,7 @@ mod tests {
                     "huge.bin",
                     "application/octet-stream",
                     too_large,
+                    None,
                 )
                 .await
                 .is_err()
@@ -500,6 +504,7 @@ mod tests {
                 "sunset.jpg",
                 "image/jpeg",
                 photo_bytes.clone(),
+                None,
             )
             .await
             .expect("send photo attachment");
@@ -516,6 +521,7 @@ mod tests {
                 "spec.pdf",
                 "application/pdf",
                 doc_bytes.clone(),
+                None,
             )
             .await
             .expect("send doc attachment");
@@ -568,6 +574,7 @@ mod tests {
                 "reply.png",
                 "image/png",
                 vec![0x89, b'P', b'N', b'G'],
+                None,
             )
             .await
             .expect("bob reply photo");
@@ -575,6 +582,310 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let alice_summaries = alice.list_chat_summaries().expect("alice summaries");
         assert_eq!(alice_summaries[0].last_message, "📷 Photo");
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn end_to_end_encrypted_group_chat_text_voice_notes_and_leave() {
+        let alice = ScytaleCore::open_in_memory(&[0x71; 32], "AliceGrp", Some(false))
+            .await
+            .expect("open alice");
+        let bob = ScytaleCore::open_in_memory(&[0x72; 32], "BobGrp", Some(false))
+            .await
+            .expect("open bob");
+        let carol = ScytaleCore::open_in_memory(&[0x73; 32], "CarolGrp", Some(false))
+            .await
+            .expect("open carol");
+
+        let a_card = alice.export_contact_card(false).expect("a card");
+        let b_card = bob.export_contact_card(false).expect("b card");
+        let c_card = carol.export_contact_card(false).expect("c card");
+
+        let a_bob = alice.import_contact_card(&b_card, Some("Bob")).expect("a->b");
+        let a_carol = alice.import_contact_card(&c_card, Some("Carol")).expect("a->c");
+        let b_alice = bob.import_contact_card(&a_card, Some("Alice")).expect("b->a");
+        let b_carol = bob.import_contact_card(&c_card, Some("Carol")).expect("b->c");
+        let c_alice = carol.import_contact_card(&a_card, Some("Alice")).expect("c->a");
+        let c_bob = carol.import_contact_card(&b_card, Some("Bob")).expect("c->b");
+
+        alice.register_peer_direct_addr(&a_bob.peer_id, bob.local_endpoint_addr());
+        alice.register_peer_direct_addr(&a_carol.peer_id, carol.local_endpoint_addr());
+        bob.register_peer_direct_addr(&b_alice.peer_id, alice.local_endpoint_addr());
+        bob.register_peer_direct_addr(&b_carol.peer_id, carol.local_endpoint_addr());
+        carol.register_peer_direct_addr(&c_alice.peer_id, alice.local_endpoint_addr());
+        carol.register_peer_direct_addr(&c_bob.peer_id, bob.local_endpoint_addr());
+
+        // 1. Alice creates a serverless E2EE group with Bob and Carol
+        let group = alice
+            .create_group(
+                "Ops Team",
+                vec![a_bob.peer_id.clone(), a_carol.peer_id.clone()],
+            )
+            .await
+            .expect("create group");
+        assert_eq!(group.name, "Ops Team");
+        assert_eq!(group.member_peer_ids.len(), 2);
+
+        // 2. Alice sends an encrypted group text message and an encrypted AAC voice note
+        let sent_text = alice
+            .send_group_message(&group.group_id, "Team check-in over Signal mesh!")
+            .await
+            .expect("send group text");
+        assert!(sent_text.outgoing);
+
+        let voice_bytes = vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', 0x4D, 0x34, 0x41];
+        let sent_voice = alice
+            .send_group_attachment(
+                &group.group_id,
+                "",
+                "voice_note.m4a",
+                "audio/mp4",
+                voice_bytes.clone(),
+                Some(12_400),
+            )
+            .await
+            .expect("send group voice");
+        assert_eq!(sent_voice.voice_duration_ms, Some(12_400));
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        // Both Bob and Carol automatically discover the group and decrypt both messages
+        let bob_groups = bob.list_groups().expect("bob groups");
+        assert_eq!(bob_groups.len(), 1);
+        assert_eq!(bob_groups[0].name, "Ops Team");
+        assert_eq!(bob_groups[0].unread_count, 2);
+        assert_eq!(bob_groups[0].last_message, "Alice: 🎙️ Voice note (0:12)");
+
+        let carol_msgs = carol
+            .list_group_messages(&group.group_id, 50)
+            .expect("carol group msgs");
+        assert_eq!(carol_msgs.len(), 2);
+        assert_eq!(carol_msgs[0].sender_alias, "Alice");
+        assert_eq!(carol_msgs[0].text_utf8, "Team check-in over Signal mesh!");
+        assert_eq!(carol_msgs[1].voice_duration_ms, Some(12_400));
+        let carol_voice = carol
+            .get_group_attachment(&carol_msgs[1].message_id)
+            .expect("carol voice att")
+            .expect("voice present");
+        assert_eq!(carol_voice.data, voice_bytes);
+
+        // 3. Carol leaves the group -> Alice and Bob remove Carol from the member roster
+        carol.leave_group(&group.group_id).await.expect("carol leave");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(carol.list_groups().expect("carol empty").is_empty());
+        let alice_group_after = alice
+            .get_group(&group.group_id)
+            .expect("alice get")
+            .expect("present");
+        assert_eq!(alice_group_after.member_peer_ids, vec![a_bob.peer_id.clone()]);
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+        carol.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn asynchronous_offline_voice_note_queues_and_flushes_when_peer_reconnects() {
+        let alice = ScytaleCore::open_in_memory(&[0x81; 32], "AliceAsync", Some(false))
+            .await
+            .expect("open alice");
+        let bob = ScytaleCore::open_in_memory(&[0x82; 32], "BobAsync", Some(false))
+            .await
+            .expect("open bob");
+
+        let a_card = alice.export_contact_card(false).expect("a card");
+        let b_card = bob.export_contact_card(false).expect("b card");
+        let bob_contact = alice.import_contact_card(&b_card, Some("Bob")).expect("a->b");
+        let alice_contact = bob.import_contact_card(&a_card, Some("Alice")).expect("b->a");
+
+        // Deliberately do NOT register Bob's direct address yet (simulating Bob offline with no relay)
+        let audio_bytes = vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let queued = alice
+            .send_chat_attachment(
+                &bob_contact.peer_id,
+                "",
+                "async_note.m4a",
+                "audio/mp4",
+                audio_bytes.clone(),
+                Some(8_200),
+            )
+            .await
+            .expect("enqueue offline voice note");
+        assert_eq!(queued.delivery_state, scytale_storage::ChatDeliveryState::Failed);
+        assert_eq!(queued.voice_duration_ms, Some(8_200));
+
+        // Now Bob comes back online on the network
+        alice.register_peer_direct_addr(&bob_contact.peer_id, bob.local_endpoint_addr());
+        bob.register_peer_direct_addr(&alice_contact.peer_id, alice.local_endpoint_addr());
+
+        let flushed = alice.flush_all_pending_deliveries().await;
+        assert_eq!(flushed, 1);
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let bob_msgs = bob
+            .list_chat_messages(&alice_contact.peer_id, 20)
+            .expect("bob msgs");
+        assert_eq!(bob_msgs.len(), 1);
+        assert_eq!(bob_msgs[0].voice_duration_ms, Some(8_200));
+        let bob_att = bob
+            .get_chat_attachment(&bob_msgs[0].message_id)
+            .expect("bob att")
+            .expect("att present");
+        assert_eq!(bob_att.data, audio_bytes);
+
+        let alice_msgs = alice
+            .list_chat_messages(&bob_contact.peer_id, 20)
+            .expect("alice msgs");
+        assert_eq!(
+            alice_msgs[0].delivery_state,
+            scytale_storage::ChatDeliveryState::Delivered
+        );
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn chunked_e2ee_file_transfer_offer_pull_verify_and_streaming_decrypt() {
+        let alice = ScytaleCore::open_in_memory(&[0x91; 32], "AliceFiles", Some(false))
+            .await
+            .expect("open alice");
+        let bob = ScytaleCore::open_in_memory(&[0x92; 32], "BobFiles", Some(false))
+            .await
+            .expect("open bob");
+
+        let a_card = alice.export_contact_card(false).expect("a card");
+        let b_card = bob.export_contact_card(false).expect("b card");
+        let bob_contact = alice.import_contact_card(&b_card, Some("Bob")).expect("a->b");
+        let alice_contact = bob.import_contact_card(&a_card, Some("Alice")).expect("b->a");
+
+        alice.register_peer_direct_addr(&bob_contact.peer_id, bob.local_endpoint_addr());
+        bob.register_peer_direct_addr(&alice_contact.peer_id, alice.local_endpoint_addr());
+
+        // Create a multi-chunk (700 KiB -> 3 chunks of 256 KiB) uncompressed file on disk
+        let tmp_dir = std::env::temp_dir().join(format!("scytale-chunk-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let src_path = tmp_dir.join("uncompressed_raw.png");
+        let payload: Vec<u8> = (0..(700 * 1024)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        std::fs::write(&src_path, &payload).expect("write src");
+        let preview = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+
+        let sent = alice
+            .send_chat_file_from_path(
+                &bob_contact.peer_id,
+                "Full res uncompressed",
+                "uncompressed_raw.png",
+                "image/png",
+                &src_path,
+                None,
+                Some(preview.clone()),
+                true, // force chunked E2EE FileOffer even under 4 MiB
+            )
+            .await
+            .expect("send chunked offer");
+        assert!(sent.file_transfer_id.is_some());
+        assert_eq!(sent.file_transfer_status.as_deref(), Some("completed"));
+        assert_eq!(sent.attachment_size, Some(payload.len() as u64));
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // Bob receives the tiny Signal FileOffer with preview thumbnail (status = "offered")
+        let bob_msgs = bob
+            .list_chat_messages(&alice_contact.peer_id, 20)
+            .expect("bob msgs");
+        assert_eq!(bob_msgs.len(), 1);
+        let offer_msg = &bob_msgs[0];
+        let transfer_id = offer_msg
+            .file_transfer_id
+            .as_deref()
+            .expect("transfer id present");
+        assert_eq!(offer_msg.file_transfer_status.as_deref(), Some("offered"));
+        assert_eq!(offer_msg.file_preview_jpeg.as_deref(), Some(preview.as_slice()));
+        assert_eq!(offer_msg.attachment_size, Some(payload.len() as u64));
+
+        // Bob pulls all encrypted chunks over /scytale/file/1 and verifies GCM + SHA-256
+        let completed = bob
+            .download_file_transfer(transfer_id)
+            .await
+            .expect("download chunked file");
+        assert_eq!(completed.status, scytale_storage::FileTransferStatus::Completed);
+        assert_eq!(completed.completed_chunks, completed.total_chunks);
+        assert_eq!(completed.total_chunks, 3);
+
+        // Streaming decrypt to file matches byte-for-byte
+        let out_path = tmp_dir.join("decrypted_out.png");
+        let (name, mime, size) = bob
+            .decrypt_message_attachment_to_file(&offer_msg.message_id, false, &out_path)
+            .expect("streaming decrypt");
+        assert_eq!(name, "uncompressed_raw.png");
+        assert_eq!(mime, "image/png");
+        assert_eq!(size, payload.len() as u64);
+        assert_eq!(std::fs::read(&out_path).expect("read out"), payload);
+
+        // Inline get_chat_attachment fallback also decrypts transparently
+        let in_mem = bob
+            .get_chat_attachment(&offer_msg.message_id)
+            .expect("in mem")
+            .expect("present");
+        assert_eq!(in_mem.data, payload);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peer_media_preference_broadcast_and_piggyback_propagation() {
+        let alice = ScytaleCore::open_in_memory(&[0x93; 32], "AlicePref", Some(false))
+            .await
+            .expect("open alice");
+        let bob = ScytaleCore::open_in_memory(&[0x94; 32], "BobPref", Some(false))
+            .await
+            .expect("open bob");
+
+        let a_card = alice.export_contact_card(false).expect("a card");
+        let b_card = bob.export_contact_card(false).expect("b card");
+        let bob_contact = alice.import_contact_card(&b_card, Some("Bob")).expect("a->b");
+        let alice_contact = bob.import_contact_card(&a_card, Some("Alice")).expect("b->a");
+
+        alice.register_peer_direct_addr(&bob_contact.peer_id, bob.local_endpoint_addr());
+        bob.register_peer_direct_addr(&alice_contact.peer_id, alice.local_endpoint_addr());
+
+        // Bob sets incoming photo preference to PreferStandard (1) and broadcasts to contacts
+        bob.set_local_media_preference(1, 5, true)
+            .await
+            .expect("set pref");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let bob_on_alice = alice
+            .list_contacts()
+            .expect("contacts")
+            .into_iter()
+            .find(|c| c.peer_id == bob_contact.peer_id)
+            .expect("bob found");
+        assert_eq!(bob_on_alice.preferred_photo_quality, 1);
+
+        // Alice updates her preference to PreferOriginal (3) without broadcast; piggybacks on next chat!
+        alice
+            .set_local_media_preference(3, 25, false)
+            .await
+            .expect("set alice pref");
+        alice
+            .send_chat_message(&bob_contact.peer_id, "Send me full-res!")
+            .await
+            .expect("send chat");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let alice_on_bob = bob
+            .list_contacts()
+            .expect("bob contacts")
+            .into_iter()
+            .find(|c| c.peer_id == alice_contact.peer_id)
+            .expect("alice found");
+        assert_eq!(alice_on_bob.preferred_photo_quality, 3);
 
         alice.shutdown().await;
         bob.shutdown().await;

@@ -17,8 +17,8 @@ android {
         applicationId = "org.scytale.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 110
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -173,6 +173,8 @@ dependencies {
     implementation(libs.lifecycle.viewmodel.compose)
     implementation(libs.coroutines.android)
     implementation(libs.datastore.preferences)
+    implementation(libs.biometric)
+    implementation(libs.fragment.ktx)
 
     implementation(libs.activity.compose)
     implementation(libs.navigation.compose)

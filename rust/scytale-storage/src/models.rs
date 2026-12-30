@@ -57,6 +57,9 @@ pub struct ContactRecord {
     pub pair_tag_secret: [u8; 32],
     pub created_at_ms: i64,
     pub last_verified_at_ms: Option<i64>,
+    /// Advisory peer incoming photo quality preference (0=NoPref, 1=Standard, 2=High, 3=Original).
+    #[serde(default)]
+    pub preferred_photo_quality: u32,
 }
 
 /// Persisted call history entry.
@@ -100,6 +103,57 @@ impl ChatDeliveryState {
     }
 }
 
+/// Lifecycle state of an E2EE chunked file transfer over `/scytale/file/1`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileTransferStatus {
+    Offered,
+    Downloading,
+    Completed,
+    Failed,
+}
+
+impl FileTransferStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Offered => "offered",
+            Self::Downloading => "downloading",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "offered" => Self::Offered,
+            "downloading" => Self::Downloading,
+            "completed" => Self::Completed,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Persisted metadata and per-file AES-256-GCM key for a chunked E2EE file transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTransferRecord {
+    pub transfer_id: String,
+    pub message_id: String,
+    pub peer_id: String,
+    pub group_id: Option<String>,
+    pub outgoing: bool,
+    pub file_name: String,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    pub chunk_size: u32,
+    pub total_chunks: u32,
+    pub completed_chunks: u32,
+    pub file_key: [u8; 32],
+    pub file_nonce: [u8; 12],
+    pub file_sha256: [u8; 32],
+    pub preview_jpeg: Option<Vec<u8>>,
+    pub status: FileTransferStatus,
+    pub created_at_ms: i64,
+}
+
 /// Persisted end-to-end encrypted 1:1 chat message stored inside SQLCipher.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessageRecord {
@@ -113,6 +167,13 @@ pub struct ChatMessageRecord {
     pub attachment_name: Option<String>,
     pub attachment_mime: Option<String>,
     pub attachment_size: Option<u64>,
+    pub voice_duration_ms: Option<u32>,
+    #[serde(default)]
+    pub file_transfer_id: Option<String>,
+    #[serde(default)]
+    pub file_transfer_status: Option<String>,
+    #[serde(default)]
+    pub file_preview_jpeg: Option<Vec<u8>>,
 }
 
 /// Encrypted binary attachment payload stored in SQLCipher alongside its parent message.
@@ -122,6 +183,7 @@ pub struct ChatAttachmentRecord {
     pub file_name: String,
     pub mime_type: String,
     pub size_bytes: u64,
+    pub voice_duration_ms: Option<u32>,
     pub data: Vec<u8>,
 }
 
@@ -132,6 +194,53 @@ pub struct ChatThreadSummary {
     pub last_message: String,
     pub last_message_at_ms: i64,
     pub unread_count: u32,
+}
+
+/// Persisted serverless E2EE group chat summary & membership record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupChatRecord {
+    pub group_id: String,
+    pub name: String,
+    pub member_peer_ids: Vec<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_message: String,
+    pub last_message_at_ms: i64,
+    pub unread_count: u32,
+}
+
+/// Persisted end-to-end encrypted group chat message (pairwise Signal PQXDH fan-out).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMessageRecord {
+    pub message_id: String,
+    pub group_id: String,
+    pub sender_peer_id: String,
+    pub sender_alias: String,
+    pub outgoing: bool,
+    pub text_utf8: String,
+    pub sent_at_ms: i64,
+    pub delivery_state: ChatDeliveryState,
+    pub read_at_ms: Option<i64>,
+    pub attachment_name: Option<String>,
+    pub attachment_mime: Option<String>,
+    pub attachment_size: Option<u64>,
+    pub voice_duration_ms: Option<u32>,
+    #[serde(default)]
+    pub file_transfer_id: Option<String>,
+    #[serde(default)]
+    pub file_transfer_status: Option<String>,
+    #[serde(default)]
+    pub file_preview_jpeg: Option<Vec<u8>>,
+}
+
+/// Queued asynchronous delivery entry for an offline peer (1:1 or group message/voice note).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeliveryRecord {
+    pub queue_id: String,
+    pub target_peer_id: String,
+    pub message_id: String,
+    pub group_id: Option<String>,
+    pub created_at_ms: i64,
 }
 
 /// Authentication strategy used when connecting to an Iroh relay server.

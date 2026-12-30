@@ -22,18 +22,24 @@ import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -43,6 +49,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,6 +69,7 @@ import org.scytale.app.ui.theme.scytaleGlassTopBarColors
 import uniffi.scytale_ffi.FfiCallLogEntry
 import uniffi.scytale_ffi.FfiChatThreadSummary
 import uniffi.scytale_ffi.FfiContactInfo
+import uniffi.scytale_ffi.FfiGroupChat
 import uniffi.scytale_ffi.FfiIrohRelayPolicy
 import uniffi.scytale_ffi.FfiNetworkProfile
 import uniffi.scytale_ffi.FfiTrustState
@@ -71,11 +80,14 @@ import java.util.Date
 @Composable
 fun ContactsScreen(
     contacts: List<FfiContactInfo>,
+    groups: List<FfiGroupChat>,
     chatSummaries: Map<String, FfiChatThreadSummary>,
     callHistory: List<FfiCallLogEntry>,
     activeProfile: FfiNetworkProfile?,
     identityAlert: Pair<String, String>?,
     onOpenChat: (FfiContactInfo) -> Unit,
+    onOpenGroup: (FfiGroupChat) -> Unit,
+    onCreateGroup: (name: String, memberPeerIds: List<String>) -> Unit,
     onVoiceCall: (FfiContactInfo) -> Unit,
     onVideoCall: (FfiContactInfo) -> Unit,
     onOpenSafetyNumber: (peerId: String) -> Unit,
@@ -86,6 +98,7 @@ fun ContactsScreen(
     onDismissIdentityAlert: () -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
     val cs = MaterialTheme.colorScheme
     val glass = LocalScytaleGlassStyle.current
 
@@ -113,8 +126,11 @@ fun ContactsScreen(
             )
         },
         floatingActionButton = {
+            val isGroupTab = selectedTab == 1
             FloatingActionButton(
-                onClick = onOpenPairing,
+                onClick = {
+                    if (isGroupTab) showCreateGroupDialog = true else onOpenPairing()
+                },
                 containerColor = if (glass.isPitchBlackOled) Color.Black else cs.primary,
                 contentColor = if (glass.isPitchBlackOled) cs.primary else cs.onPrimary,
                 modifier = if (glass.isPitchBlackOled) {
@@ -123,7 +139,10 @@ fun ContactsScreen(
                     Modifier
                 }
             ) {
-                Icon(Icons.Default.QrCode2, contentDescription = "Pair Peer via QR")
+                Icon(
+                    imageVector = if (isGroupTab) Icons.Default.GroupAdd else Icons.Default.QrCode2,
+                    contentDescription = if (isGroupTab) "Create Encrypted Group" else "Pair Peer via QR"
+                )
             }
         }
     ) { innerPadding ->
@@ -185,66 +204,309 @@ fun ContactsScreen(
             ) {
                 val totalUnread = chatSummaries.values.sumOf { it.unreadCount.toInt() }
                 val contactsTabTitle = if (totalUnread > 0) {
-                    "Contacts (${contacts.size}) · $totalUnread"
+                    "Contacts · $totalUnread"
                 } else {
                     "Contacts (${contacts.size})"
                 }
-                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text(contactsTabTitle) })
-                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("History") })
+                val groupUnread = groups.sumOf { it.unreadCount.toInt() }
+                val groupsTabTitle = if (groupUnread > 0) {
+                    "Groups · $groupUnread"
+                } else {
+                    "Groups (${groups.size})"
+                }
+                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text(contactsTabTitle, maxLines = 1) })
+                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text(groupsTabTitle, maxLines = 1) })
+                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("History", maxLines = 1) })
             }
 
-            if (selectedTab == 0) {
-                LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    if (contacts.isEmpty()) {
-                        item {
-                            EmptyContactsCard(
-                                onOpenPairing = onOpenPairing,
-                                onOpenLoopbackTest = onOpenLoopbackTest
-                            )
-                        }
-                    } else {
-                        items(contacts, key = { it.peerId }) { contact ->
-                            ContactCard(
-                                contact = contact,
-                                chatSummary = chatSummaries[contact.peerId],
-                                onOpenChat = { onOpenChat(contact) },
-                                onVoiceCall = { onVoiceCall(contact) },
-                                onVideoCall = { onVideoCall(contact) },
-                                onOpenSafetyNumber = { onOpenSafetyNumber(contact.peerId) }
-                            )
+            when (selectedTab) {
+                0 -> {
+                    LazyColumn(
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (contacts.isEmpty()) {
+                            item {
+                                EmptyContactsCard(
+                                    onOpenPairing = onOpenPairing,
+                                    onOpenLoopbackTest = onOpenLoopbackTest
+                                )
+                            }
+                        } else {
+                            items(contacts, key = { it.peerId }) { contact ->
+                                ContactCard(
+                                    contact = contact,
+                                    chatSummary = chatSummaries[contact.peerId],
+                                    onOpenChat = { onOpenChat(contact) },
+                                    onVoiceCall = { onVoiceCall(contact) },
+                                    onVideoCall = { onVideoCall(contact) },
+                                    onOpenSafetyNumber = { onOpenSafetyNumber(contact.peerId) }
+                                )
+                            }
                         }
                     }
                 }
-            } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    if (callHistory.isEmpty()) {
-                        item {
-                            Text(
-                                text = "No encrypted calls recorded yet.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = cs.onSurfaceVariant,
-                                modifier = Modifier.padding(16.dp)
-                            )
+
+                1 -> {
+                    LazyColumn(
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (groups.isEmpty()) {
+                            item {
+                                EmptyGroupsCard(
+                                    hasContacts = contacts.isNotEmpty(),
+                                    onCreateGroup = { showCreateGroupDialog = true },
+                                    onOpenPairing = onOpenPairing
+                                )
+                            }
+                        } else {
+                            items(groups, key = { it.groupId }) { group ->
+                                GroupChatCard(
+                                    group = group,
+                                    onOpenGroup = { onOpenGroup(group) }
+                                )
+                            }
                         }
-                    } else {
-                        items(callHistory, key = { it.callId }) { log ->
-                            val alias = contacts.firstOrNull { it.peerId == log.peerId }?.alias
-                                ?: log.peerId.take(12)
-                            CallHistoryRow(entry = log, alias = alias)
+                    }
+                }
+
+                else -> {
+                    LazyColumn(
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (callHistory.isEmpty()) {
+                            item {
+                                Text(
+                                    text = "No encrypted calls recorded yet.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = cs.onSurfaceVariant,
+                                    modifier = Modifier.padding(16.dp)
+                                )
+                            }
+                        } else {
+                            items(callHistory, key = { it.callId }) { log ->
+                                val alias = contacts.firstOrNull { it.peerId == log.peerId }?.alias
+                                    ?: log.peerId.take(12)
+                                CallHistoryRow(entry = log, alias = alias)
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    if (showCreateGroupDialog) {
+        CreateGroupDialog(
+            contacts = contacts,
+            onCreate = { name, peerIds ->
+                showCreateGroupDialog = false
+                onCreateGroup(name, peerIds)
+            },
+            onDismiss = { showCreateGroupDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun GroupChatCard(
+    group: FfiGroupChat,
+    onOpenGroup: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    ScytaleGlassCard(
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpenGroup)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(CircleShape)
+                    .background(cs.secondary.copy(alpha = 0.18f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Group,
+                    contentDescription = null,
+                    tint = cs.secondary
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = group.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = cs.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    val unread = group.unreadCount.toInt()
+                    if (unread > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(cs.primary)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (unread > 99) "99+" else unread.toString(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onPrimary
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = group.lastMessage.takeIf { it.isNotBlank() }
+                        ?: "${group.memberPeerIds.size + 1} members · Serverless Signal mesh",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = "${group.memberPeerIds.size + 1} ppl",
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.primary
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmptyGroupsCard(
+    hasContacts: Boolean,
+    onCreateGroup: () -> Unit,
+    onOpenPairing: () -> Unit,
+) {
+    ScytaleGlassCard(
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("Serverless Encrypted Groups", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                text = "Create private group chats with zero central servers. Messages, photos, and voice notes fan out directly over pairwise Signal PQXDH + Double Ratchet sessions and queue automatically if a member is offline.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (hasContacts) {
+                Button(onClick = onCreateGroup) {
+                    Icon(Icons.Default.GroupAdd, contentDescription = null)
+                    Text("  Create Group")
+                }
+            } else {
+                TextButton(onClick = onOpenPairing) {
+                    Text("Pair Contacts First")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreateGroupDialog(
+    contacts: List<FfiContactInfo>,
+    onCreate: (String, List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var groupName by remember { mutableStateOf("") }
+    val selectedIds = remember { mutableStateListOf<String>() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New Encrypted Group") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = groupName,
+                    onValueChange = { groupName = it },
+                    label = { Text("Group Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (contacts.isEmpty()) {
+                    Text(
+                        "Pair at least one contact first to start a group chat.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        "Select Paired Members",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        contacts.forEach { contact ->
+                            val checked = contact.peerId in selectedIds
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (checked) selectedIds.remove(contact.peerId)
+                                        else selectedIds.add(contact.peerId)
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        if (isChecked && contact.peerId !in selectedIds) {
+                                            selectedIds.add(contact.peerId)
+                                        } else if (!isChecked) {
+                                            selectedIds.remove(contact.peerId)
+                                        }
+                                    }
+                                )
+                                Text(contact.alias, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = groupName.isNotBlank() && selectedIds.isNotEmpty(),
+                onClick = { onCreate(groupName.trim(), selectedIds.toList()) }
+            ) {
+                Text("Create")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

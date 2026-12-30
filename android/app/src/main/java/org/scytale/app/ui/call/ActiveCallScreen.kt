@@ -91,6 +91,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -100,6 +101,7 @@ import androidx.core.telecom.CallEndpointCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import org.scytale.app.CallWindowPolicy
 import org.scytale.app.logging.ScytaleLog
 import org.scytale.app.media.VideoCallSettings
 import org.scytale.app.media.VideoFilterPreset
@@ -127,6 +129,8 @@ import kotlin.math.roundToInt
  * Full-screen E2EE Voice & Video Call screen.
  *
  * - Remote decrypted H.264 stream renders aspect-ratio-fitted onto a hardware-accelerated [TextureView].
+ * - Keeps the display awake (`View.keepScreenOn` + Activity `FLAG_KEEP_SCREEN_ON`) during video calls
+ *   on both caller and receiver so the screen never dims or auto-locks mid-conversation.
  * - Auto-hiding clean chrome fades out top & bottom controls after 4 seconds on active video calls
  *   and smoothly restores them on tap.
  * - Local draggable CameraX PiP is strictly clamped inside visible safe bounds with magnetic
@@ -160,6 +164,21 @@ fun ActiveCallScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val density = LocalDensity.current
+    val hostView = LocalView.current
+
+    val keepDisplayAwake = CallWindowPolicy.shouldKeepScreenOn(
+        phase = callState.phase,
+        withVideo = callState.withVideo,
+        localVideoEnabled = callState.videoEnabled,
+        remoteVideoEnabled = callState.remoteVideoEnabled,
+    )
+    DisposableEffect(hostView, keepDisplayAwake) {
+        val previous = hostView.keepScreenOn
+        hostView.keepScreenOn = keepDisplayAwake
+        onDispose {
+            hostView.keepScreenOn = previous
+        }
+    }
 
     var useFrontCamera by remember { mutableStateOf(true) }
     var showCryptoSheet by remember { mutableStateOf(false) }

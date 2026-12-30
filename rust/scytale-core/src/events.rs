@@ -1,5 +1,7 @@
 use scytale_media::{DecryptedMediaFrame, MediaStatsSnapshot};
-use scytale_storage::{ChatDeliveryState, ChatMessageRecord, TrustState};
+use scytale_storage::{
+    ChatDeliveryState, ChatMessageRecord, GroupChatRecord, GroupMessageRecord, TrustState,
+};
 
 /// Configurable Rust diagnostic log severity level.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -69,6 +71,19 @@ pub struct CallNetworkMetrics {
     pub media_stats: MediaStatsSnapshot,
 }
 
+/// Live progress event for chunked E2EE file transfers over `/scytale/file/1`.
+#[derive(Clone, Debug)]
+pub struct FileTransferProgressEvent {
+    pub transfer_id: String,
+    pub message_id: String,
+    pub peer_id: String,
+    pub group_id: Option<String>,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub status: String,
+    pub error: Option<String>,
+}
+
 /// Host callback sink implemented by Kotlin (via UniFFI), Swift, or Rust tests.
 pub trait CoreEventSink: Send + Sync {
     fn on_call_state_changed(&self, snapshot: CallStateSnapshot);
@@ -84,6 +99,17 @@ pub trait CoreEventSink: Send + Sync {
         _state: ChatDeliveryState,
     ) {
     }
+    fn on_group_updated(&self, _group: GroupChatRecord) {}
+    fn on_group_message_received(&self, _message: GroupMessageRecord) {}
+    fn on_group_delivery_updated(
+        &self,
+        _group_id: String,
+        _message_id: String,
+        _state: ChatDeliveryState,
+    ) {
+    }
+    fn on_file_transfer_progress(&self, _event: FileTransferProgressEvent) {}
+    fn on_peer_media_preference_changed(&self, _peer_id: String, _preferred_photo_quality: u32) {}
     fn on_log_record(&self, _record: LogRecord) {}
 }
 

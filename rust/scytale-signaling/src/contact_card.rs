@@ -83,6 +83,7 @@ impl ParsedContactCard {
             pair_tag_secret: self.pair_tag_secret,
             created_at_ms: now_ms,
             last_verified_at_ms: None,
+            preferred_photo_quality: 0,
         }
     }
 }

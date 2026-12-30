@@ -4067,6 +4067,7 @@ dependencies = [
  "scytale-storage",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -4079,6 +4080,7 @@ dependencies = [
 name = "scytale-crypto"
 version = "1.0.0"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "hex",
  "hkdf 0.12.4",

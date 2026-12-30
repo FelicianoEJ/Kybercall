@@ -7,16 +7,18 @@
 use std::sync::{Arc, Once};
 
 use scytale_core::{
-    CallNetworkMetrics, CallPhase, CallStateSnapshot, CoreError, CoreEventSink, IncomingCallOffer,
-    LogLevel, LogRecord, ScytaleCore, init_tracing_bridge, set_global_log_level,
+    CallNetworkMetrics, CallPhase, CallStateSnapshot, CoreError, CoreEventSink,
+    FileTransferProgressEvent, IncomingCallOffer, LogLevel, LogRecord, ScytaleCore,
+    init_tracing_bridge, set_global_log_level,
 };
 use scytale_crypto::MediaTrackKind;
 use scytale_media::DecryptedMediaFrame;
 use scytale_signaling::{EndpointProbeResult, RelayConnectionStatus};
 use scytale_storage::{
     CallLogRecord, ChatAttachmentRecord, ChatDeliveryState, ChatMessageRecord, ChatThreadSummary,
-    ContactRecord, DiscoveryConfig, HttpHeaderEntry, IrohRelayPolicy, NetworkProfile,
-    RelayAuthMode, RelayServer, SignalingBackendKind, SignalingEndpoint, TrustState,
+    ContactRecord, DiscoveryConfig, GroupChatRecord, GroupMessageRecord, HttpHeaderEntry,
+    IrohRelayPolicy, NetworkProfile, RelayAuthMode, RelayServer, SignalingBackendKind,
+    SignalingEndpoint, TrustState,
 };
 use tokio::runtime::Runtime;
 use zeroize::Zeroize;
@@ -488,6 +490,7 @@ pub struct FfiContactInfo {
     pub relay_hints: Vec<String>,
     pub created_at_ms: i64,
     pub last_verified_at_ms: Option<i64>,
+    pub preferred_photo_quality: u32,
 }
 
 impl From<ContactRecord> for FfiContactInfo {
@@ -500,6 +503,7 @@ impl From<ContactRecord> for FfiContactInfo {
             relay_hints: c.relay_hints,
             created_at_ms: c.created_at_ms,
             last_verified_at_ms: c.last_verified_at_ms,
+            preferred_photo_quality: c.preferred_photo_quality,
         }
     }
 }
@@ -715,6 +719,10 @@ pub struct FfiChatMessage {
     pub attachment_name: Option<String>,
     pub attachment_mime: Option<String>,
     pub attachment_size: Option<u64>,
+    pub voice_duration_ms: Option<u32>,
+    pub file_transfer_id: Option<String>,
+    pub file_transfer_status: Option<String>,
+    pub file_preview_jpeg: Option<Vec<u8>>,
 }
 
 impl From<ChatMessageRecord> for FfiChatMessage {
@@ -730,6 +738,10 @@ impl From<ChatMessageRecord> for FfiChatMessage {
             attachment_name: m.attachment_name,
             attachment_mime: m.attachment_mime,
             attachment_size: m.attachment_size,
+            voice_duration_ms: m.voice_duration_ms,
+            file_transfer_id: m.file_transfer_id,
+            file_transfer_status: m.file_transfer_status,
+            file_preview_jpeg: m.file_preview_jpeg,
         }
     }
 }
@@ -740,6 +752,7 @@ pub struct FfiChatAttachment {
     pub file_name: String,
     pub mime_type: String,
     pub size_bytes: u64,
+    pub voice_duration_ms: Option<u32>,
     pub data: Vec<u8>,
 }
 
@@ -750,6 +763,7 @@ impl From<ChatAttachmentRecord> for FfiChatAttachment {
             file_name: a.file_name,
             mime_type: a.mime_type,
             size_bytes: a.size_bytes,
+            voice_duration_ms: a.voice_duration_ms,
             data: a.data,
         }
     }
@@ -774,6 +788,110 @@ impl From<ChatThreadSummary> for FfiChatThreadSummary {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGroupChat {
+    pub group_id: String,
+    pub name: String,
+    pub member_peer_ids: Vec<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_message: String,
+    pub last_message_at_ms: i64,
+    pub unread_count: u32,
+}
+
+impl From<GroupChatRecord> for FfiGroupChat {
+    fn from(g: GroupChatRecord) -> Self {
+        Self {
+            group_id: g.group_id,
+            name: g.name,
+            member_peer_ids: g.member_peer_ids,
+            created_at_ms: g.created_at_ms,
+            updated_at_ms: g.updated_at_ms,
+            last_message: g.last_message,
+            last_message_at_ms: g.last_message_at_ms,
+            unread_count: g.unread_count,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGroupMessage {
+    pub message_id: String,
+    pub group_id: String,
+    pub sender_peer_id: String,
+    pub sender_alias: String,
+    pub outgoing: bool,
+    pub text_utf8: String,
+    pub sent_at_ms: i64,
+    pub delivery_state: FfiChatDeliveryState,
+    pub read_at_ms: Option<i64>,
+    pub attachment_name: Option<String>,
+    pub attachment_mime: Option<String>,
+    pub attachment_size: Option<u64>,
+    pub voice_duration_ms: Option<u32>,
+    pub file_transfer_id: Option<String>,
+    pub file_transfer_status: Option<String>,
+    pub file_preview_jpeg: Option<Vec<u8>>,
+}
+
+impl From<GroupMessageRecord> for FfiGroupMessage {
+    fn from(m: GroupMessageRecord) -> Self {
+        Self {
+            message_id: m.message_id,
+            group_id: m.group_id,
+            sender_peer_id: m.sender_peer_id,
+            sender_alias: m.sender_alias,
+            outgoing: m.outgoing,
+            text_utf8: m.text_utf8,
+            sent_at_ms: m.sent_at_ms,
+            delivery_state: m.delivery_state.into(),
+            read_at_ms: m.read_at_ms,
+            attachment_name: m.attachment_name,
+            attachment_mime: m.attachment_mime,
+            attachment_size: m.attachment_size,
+            voice_duration_ms: m.voice_duration_ms,
+            file_transfer_id: m.file_transfer_id,
+            file_transfer_status: m.file_transfer_status,
+            file_preview_jpeg: m.file_preview_jpeg,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiFileTransferProgress {
+    pub transfer_id: String,
+    pub message_id: String,
+    pub peer_id: String,
+    pub group_id: Option<String>,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+impl From<FileTransferProgressEvent> for FfiFileTransferProgress {
+    fn from(e: FileTransferProgressEvent) -> Self {
+        Self {
+            transfer_id: e.transfer_id,
+            message_id: e.message_id,
+            peer_id: e.peer_id,
+            group_id: e.group_id,
+            bytes_done: e.bytes_done,
+            total_bytes: e.total_bytes,
+            status: e.status,
+            error: e.error,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiExportedAttachmentMeta {
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
 /// Callback trait implemented in Kotlin (or Swift) to receive real-time events from Rust.
 #[uniffi::export(callback_interface)]
 pub trait ScytaleEventListener: Send + Sync {
@@ -789,6 +907,16 @@ pub trait ScytaleEventListener: Send + Sync {
         message_id: String,
         state: FfiChatDeliveryState,
     );
+    fn on_group_updated(&self, group: FfiGroupChat);
+    fn on_group_message_received(&self, message: FfiGroupMessage);
+    fn on_group_delivery_updated(
+        &self,
+        group_id: String,
+        message_id: String,
+        state: FfiChatDeliveryState,
+    );
+    fn on_file_transfer_progress(&self, progress: FfiFileTransferProgress);
+    fn on_peer_media_preference_changed(&self, peer_id: String, preferred_photo_quality: u32);
     fn on_log_record(&self, record: FfiLogRecord);
 }
 
@@ -836,6 +964,33 @@ impl CoreEventSink for ListenerBridge {
     ) {
         self.inner
             .on_chat_delivery_updated(peer_id, message_id, state.into());
+    }
+
+    fn on_group_updated(&self, group: GroupChatRecord) {
+        self.inner.on_group_updated(group.into());
+    }
+
+    fn on_group_message_received(&self, message: GroupMessageRecord) {
+        self.inner.on_group_message_received(message.into());
+    }
+
+    fn on_group_delivery_updated(
+        &self,
+        group_id: String,
+        message_id: String,
+        state: ChatDeliveryState,
+    ) {
+        self.inner
+            .on_group_delivery_updated(group_id, message_id, state.into());
+    }
+
+    fn on_file_transfer_progress(&self, event: FileTransferProgressEvent) {
+        self.inner.on_file_transfer_progress(event.into());
+    }
+
+    fn on_peer_media_preference_changed(&self, peer_id: String, preferred_photo_quality: u32) {
+        self.inner
+            .on_peer_media_preference_changed(peer_id, preferred_photo_quality);
     }
 
     fn on_log_record(&self, record: LogRecord) {
@@ -1283,13 +1438,21 @@ impl ScytaleEngine {
         file_name: String,
         mime_type: String,
         data: Vec<u8>,
+        voice_duration_ms: Option<u32>,
     ) -> Result<FfiChatMessage, ScytaleFfiError> {
         let core = Arc::clone(&self.core);
         let msg = self
             .rt
             .spawn(async move {
-                core.send_chat_attachment(&peer_id, &caption_utf8, &file_name, &mime_type, data)
-                    .await
+                core.send_chat_attachment(
+                    &peer_id,
+                    &caption_utf8,
+                    &file_name,
+                    &mime_type,
+                    data,
+                    voice_duration_ms,
+                )
+                .await
             })
             .await
             .map_err(|e| ScytaleFfiError::Internal {
@@ -1344,6 +1507,299 @@ impl ScytaleEngine {
 
     pub fn mark_chat_read(&self, peer_id: String) -> Result<(), ScytaleFfiError> {
         self.core.mark_chat_read(&peer_id)?;
+        Ok(())
+    }
+
+    // ---- Serverless E2EE Group Chat & Offline Pending Delivery Queue ----
+
+    pub async fn create_group(
+        &self,
+        name: String,
+        member_peer_ids: Vec<String>,
+    ) -> Result<FfiGroupChat, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let group = self
+            .rt
+            .spawn(async move { core.create_group(&name, member_peer_ids).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(group.into())
+    }
+
+    pub async fn rename_group(
+        &self,
+        group_id: String,
+        new_name: String,
+    ) -> Result<FfiGroupChat, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let group = self
+            .rt
+            .spawn(async move { core.rename_group(&group_id, &new_name).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(group.into())
+    }
+
+    pub async fn add_group_member(
+        &self,
+        group_id: String,
+        peer_id: String,
+    ) -> Result<FfiGroupChat, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let group = self
+            .rt
+            .spawn(async move { core.add_group_member(&group_id, &peer_id).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(group.into())
+    }
+
+    pub async fn leave_group(&self, group_id: String) -> Result<(), ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        self.rt
+            .spawn(async move { core.leave_group(&group_id).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(())
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<FfiGroupChat>, ScytaleFfiError> {
+        Ok(self
+            .core
+            .list_groups()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn list_group_messages(
+        &self,
+        group_id: String,
+        limit: u32,
+    ) -> Result<Vec<FfiGroupMessage>, ScytaleFfiError> {
+        Ok(self
+            .core
+            .list_group_messages(&group_id, limit as usize)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn get_group_attachment(
+        &self,
+        message_id: String,
+    ) -> Result<Option<FfiChatAttachment>, ScytaleFfiError> {
+        Ok(self.core.get_group_attachment(&message_id)?.map(Into::into))
+    }
+
+    pub fn mark_group_read(&self, group_id: String) -> Result<(), ScytaleFfiError> {
+        self.core.mark_group_read(&group_id)?;
+        Ok(())
+    }
+
+    pub async fn send_group_message(
+        &self,
+        group_id: String,
+        text_utf8: String,
+    ) -> Result<FfiGroupMessage, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let msg = self
+            .rt
+            .spawn(async move { core.send_group_message(&group_id, &text_utf8).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(msg.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_group_attachment(
+        &self,
+        group_id: String,
+        caption_utf8: String,
+        file_name: String,
+        mime_type: String,
+        data: Vec<u8>,
+        voice_duration_ms: Option<u32>,
+    ) -> Result<FfiGroupMessage, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let msg = self
+            .rt
+            .spawn(async move {
+                core.send_group_attachment(
+                    &group_id,
+                    &caption_utf8,
+                    &file_name,
+                    &mime_type,
+                    data,
+                    voice_duration_ms,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(msg.into())
+    }
+
+    pub async fn retry_group_message(
+        &self,
+        message_id: String,
+    ) -> Result<FfiGroupMessage, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let msg = self
+            .rt
+            .spawn(async move { core.retry_group_message(&message_id).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(msg.into())
+    }
+
+    pub async fn flush_pending_deliveries(&self) -> u32 {
+        let core = Arc::clone(&self.core);
+        self.rt
+            .spawn(async move { core.flush_all_pending_deliveries().await as u32 })
+            .await
+            .unwrap_or(0)
+    }
+
+    // ---- Chunked E2EE File Transfers (/scytale/file/1) & Peer Media Quality Hints ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_chat_file_from_path(
+        &self,
+        peer_id: String,
+        caption_utf8: String,
+        file_name: String,
+        mime_type: String,
+        source_path: String,
+        voice_duration_ms: Option<u32>,
+        preview_jpeg: Option<Vec<u8>>,
+        force_chunked: bool,
+    ) -> Result<FfiChatMessage, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let msg = self
+            .rt
+            .spawn(async move {
+                core.send_chat_file_from_path(
+                    &peer_id,
+                    &caption_utf8,
+                    &file_name,
+                    &mime_type,
+                    std::path::Path::new(&source_path),
+                    voice_duration_ms,
+                    preview_jpeg,
+                    force_chunked,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(msg.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_group_file_from_path(
+        &self,
+        group_id: String,
+        caption_utf8: String,
+        file_name: String,
+        mime_type: String,
+        source_path: String,
+        voice_duration_ms: Option<u32>,
+        preview_jpeg: Option<Vec<u8>>,
+        force_chunked: bool,
+    ) -> Result<FfiGroupMessage, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let msg = self
+            .rt
+            .spawn(async move {
+                core.send_group_file_from_path(
+                    &group_id,
+                    &caption_utf8,
+                    &file_name,
+                    &mime_type,
+                    std::path::Path::new(&source_path),
+                    voice_duration_ms,
+                    preview_jpeg,
+                    force_chunked,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(msg.into())
+    }
+
+    pub async fn download_file_transfer(
+        &self,
+        transfer_id: String,
+    ) -> Result<String, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let ft = self
+            .rt
+            .spawn(async move { core.download_file_transfer(&transfer_id).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(ft.status.as_str().to_string())
+    }
+
+    pub fn decrypt_message_attachment_to_file(
+        &self,
+        message_id: String,
+        is_group: bool,
+        dest_path: String,
+    ) -> Result<FfiExportedAttachmentMeta, ScytaleFfiError> {
+        let (file_name, mime_type, size_bytes) = self.core.decrypt_message_attachment_to_file(
+            &message_id,
+            is_group,
+            std::path::Path::new(&dest_path),
+        )?;
+        Ok(FfiExportedAttachmentMeta {
+            file_name,
+            mime_type,
+            size_bytes,
+        })
+    }
+
+    pub async fn set_local_media_preference(
+        &self,
+        preferred_photo_quality: u32,
+        preferred_max_inline_mb: u32,
+        broadcast_to_contacts: bool,
+    ) -> Result<(), ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        self.rt
+            .spawn(async move {
+                core.set_local_media_preference(
+                    preferred_photo_quality,
+                    preferred_max_inline_mb,
+                    broadcast_to_contacts,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
         Ok(())
     }
 

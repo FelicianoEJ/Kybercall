@@ -10,6 +10,8 @@ coroutines = "1.9.0"
 compose-bom = "2024.12.01"
 camerax = "1.4.1"
 datastore = "1.1.1"
+biometric = "1.1.0"
+fragment-ktx = "1.8.5"
 jna = "5.17.0"
 zxing-core = "3.5.3"
 junit = "4.13.2"
@@ -34,6 +36,8 @@ camerax-camera2 = { group = "androidx.camera", name = "camera-camera2", version.
 camerax-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "camerax" }
 camerax-view = { group = "androidx.camera", name = "camera-view", version.ref = "camerax" }
 datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
+biometric = { group = "androidx.biometric", name = "biometric", version.ref = "biometric" }
+fragment-ktx = { group = "androidx.fragment", name = "fragment-ktx", version.ref = "fragment-ktx" }
 # JNA 5.17.0 ships 16 KB page-aligned native libraries on 64-bit Android ABIs for UniFFI
 jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing-core" }

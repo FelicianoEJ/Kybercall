@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,28 +16,32 @@ use libsignal_protocol::{
 use prost::Message;
 use rand::{RngCore, TryRngCore, rngs::OsRng};
 use scytale_crypto::{
-    CallMediaSecret, DEFAULT_DEVICE_ID, SafetyNumber, compute_channel_binding_mac,
-    compute_safety_number, derive_blinded_ring_tag, generate_local_identity,
-    peer_id_from_identity_key, protocol_address_for_identity, verify_channel_binding_mac,
-    verify_scannable_safety_number,
+    CallMediaSecret, DEFAULT_DEVICE_ID, DEFAULT_FILE_CHUNK_SIZE, FILE_AUTH_TAG_LEN,
+    FileEncryptionMaterial, SafetyNumber, compute_channel_binding_mac, compute_file_pull_mac,
+    compute_safety_number, decrypt_file_chunk, derive_blinded_ring_tag, encrypt_file_chunk,
+    generate_local_identity, peer_id_from_identity_key, protocol_address_for_identity,
+    verify_channel_binding_mac, verify_file_pull_mac, verify_scannable_safety_number,
 };
 use scytale_media::{EncryptedMoqSession, MOQ_MEDIA_ALPN};
 use scytale_signaling::proto::{
     CallAnswer, CallHangup, CallMediaKeyRotate, CallOffer, CallStateUpdate, ChatEnvelope,
-    CiphertextKind, ControlMessage, HangupReason, WireEnvelope, control_message::Payload,
+    CiphertextKind, ControlMessage, HangupReason, PeerMediaPreference, WireEnvelope,
+    control_message::Payload,
 };
 use scytale_signaling::{
-    CONTROL_ALPN, EndpointProbeResult, RelayConnectionStatus, build_iroh_endpoint,
-    build_signaling_providers, default_relay_urls, dial_control_peer, endpoint_id_from_bytes,
-    export_contact_card_uri, hot_reload_network_profile, parse_contact_card_uri,
-    probe_endpoint_url, probe_endpoint_url_with_options, recv_wire_envelope, send_wire_envelope,
-    snapshot_relay_statuses,
+    CONTROL_ALPN, EndpointProbeResult, FILE_TRANSFER_ALPN, RelayConnectionStatus,
+    build_iroh_endpoint, build_signaling_providers, default_relay_urls, dial_control_peer,
+    dial_file_peer, endpoint_id_from_bytes, export_contact_card_uri, hot_reload_network_profile,
+    parse_contact_card_uri, probe_endpoint_url, probe_endpoint_url_with_options,
+    recv_wire_envelope, send_wire_envelope, snapshot_relay_statuses,
 };
 use scytale_storage::{
     CallLogRecord, ChatAttachmentRecord, ChatDeliveryState, ChatMessageRecord, ChatThreadSummary,
-    ContactRecord, HttpHeaderEntry, IrohRelayPolicy, LocalDeviceRecord, NetworkProfile,
-    RelayAuthMode, ScytaleVault, SignalingBackendKind, TrustState,
+    ContactRecord, FileTransferRecord, FileTransferStatus, GroupChatRecord, GroupMessageRecord,
+    HttpHeaderEntry, IrohRelayPolicy, LocalDeviceRecord, NetworkProfile, RelayAuthMode,
+    ScytaleVault, SignalingBackendKind, TrustState,
 };
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -44,15 +49,28 @@ use uuid::Uuid;
 use crate::call_fsm::ActiveCallContext;
 use crate::error::{CoreError, CoreResult};
 use crate::events::{
-    CallNetworkMetrics, CallPhase, CoreEventSink, IncomingCallOffer, NoopEventSink,
+    CallNetworkMetrics, CallPhase, CoreEventSink, FileTransferProgressEvent, IncomingCallOffer,
+    NoopEventSink,
 };
 
-/// Maximum Signal-encrypted attachment size per chat message (8 MiB).
-pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum Signal-encrypted inline attachment size per chat message (24 MiB).
+pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
+
+/// Size threshold above which `send_*_file_from_path` switches from inline Signal attachment
+/// to authenticated chunked E2EE file transfer over `/scytale/file/1` (4 MiB).
+pub const INLINE_ATTACHMENT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum supported file size for chunked E2EE transfers over `/scytale/file/1` (100 MiB).
+pub const MAX_CHUNKED_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+const FILE_TRANSFER_MAGIC: &[u8; 4] = b"SCFT";
+const FILE_TRANSFER_VERSION: u8 = 1;
+const MAX_FILE_PREVIEW_JPEG_BYTES: usize = 32 * 1024;
 
 /// Cross-platform Scytale core engine owning the encrypted SQLCipher vault,
 /// `libsignal` sessions, live Iroh QUIC endpoint, runtime-reconfigurable network profiles,
-/// hardened Call FSM, E2EE P2P chat, and SFrame-encrypted `moq-lite-07` media sessions.
+/// hardened Call FSM, E2EE P2P chat/groups, chunked E2EE file transfers, and SFrame-encrypted
+/// `moq-lite-07` media sessions.
 pub struct ScytaleCore {
     vault: ScytaleVault,
     endpoint: Endpoint,
@@ -64,8 +82,12 @@ pub struct ScytaleCore {
     active_terminated: RwLock<Option<Arc<AtomicBool>>>,
     /// Reusable live `/scytale/ctrl/1` connections for instant E2EE chat delivery & receipts.
     peer_chat_conns: RwLock<HashMap<String, Connection>>,
+    /// Guards concurrent pending-queue flushes per peer to prevent duplicate sends.
+    flushing_peers: Mutex<HashSet<String>>,
     /// Optional peer address overrides (for LAN direct IP or loopback tests).
     peer_addr_hints: RwLock<HashMap<String, EndpointAddr>>,
+    /// Local device's advisory incoming photo quality preference (0=NoPref, 1=Std, 2=High, 3=Orig).
+    local_preferred_photo_quality: AtomicU32,
     /// Serializes Signal ratchet mutations cleanly across concurrent streams.
     signal_lock: Mutex<()>,
     sink: RwLock<Arc<dyn CoreEventSink>>,
@@ -75,7 +97,7 @@ pub struct ScytaleCore {
 impl ScytaleCore {
     /// Opens an encrypted SQLCipher vault at `db_path`, bootstraps local Signal + Iroh keys
     /// on first launch, binds the Iroh endpoint strictly according to the stored `NetworkProfile`,
-    /// and starts the background control + MoQ accept loop.
+    /// and starts the background control + file + MoQ accept loop.
     pub async fn open<P: AsRef<Path>>(
         db_path: P,
         vault_key: &[u8],
@@ -119,7 +141,7 @@ impl ScytaleCore {
         let endpoint = build_iroh_endpoint(
             local.iroh_secret_key,
             &profile,
-            vec![MOQ_MEDIA_ALPN.to_vec()],
+            vec![MOQ_MEDIA_ALPN.to_vec(), FILE_TRANSFER_ALPN.to_vec()],
         )
         .await?;
 
@@ -139,7 +161,9 @@ impl ScytaleCore {
             active_call: Mutex::new(None),
             active_terminated: RwLock::new(None),
             peer_chat_conns: RwLock::new(HashMap::new()),
+            flushing_peers: Mutex::new(HashSet::new()),
             peer_addr_hints: RwLock::new(HashMap::new()),
+            local_preferred_photo_quality: AtomicU32::new(0),
             signal_lock: Mutex::new(()),
             sink: RwLock::new(Arc::new(NoopEventSink)),
             shutdown: CancellationToken::new(),
@@ -153,6 +177,7 @@ impl ScytaleCore {
     fn spawn_relay_status_watcher(self: &Arc<Self>) {
         let endpoint = self.endpoint.clone();
         let shutdown = self.shutdown.clone();
+        let weak_core = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut stream = endpoint.home_relay_status().stream();
             loop {
@@ -160,6 +185,7 @@ impl ScytaleCore {
                     _ = shutdown.cancelled() => break,
                     maybe_statuses = stream.next() => {
                         let Some(statuses) = maybe_statuses else { break };
+                        let mut any_connected = false;
                         for st in statuses {
                             if let Some(reason) = st.auth_denied_reason() {
                                 warn!(
@@ -170,9 +196,15 @@ impl ScytaleCore {
                                 warn!("iroh relay {} protocol incompatible", st.url());
                             } else if st.is_connected() {
                                 info!("iroh home relay connected: {}", st.url());
+                                any_connected = true;
                             } else if let Some(err) = st.last_error() {
                                 warn!("iroh relay {} error: {err:#}", st.url());
                             }
+                        }
+                        if any_connected && let Some(core) = weak_core.upgrade() {
+                            tokio::spawn(async move {
+                                let _ = core.flush_all_pending_deliveries().await;
+                            });
                         }
                     }
                 }
@@ -324,8 +356,12 @@ impl ScytaleCore {
         .await
     }
 
-    pub async fn notify_network_changed(&self) {
+    pub async fn notify_network_changed(self: &Arc<Self>) {
         self.endpoint.network_change().await;
+        let core = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = core.flush_all_pending_deliveries().await;
+        });
     }
 
     // ---- Contacts, Pairing & Safety Numbers ----
@@ -978,8 +1014,8 @@ impl ScytaleCore {
 
     /// Encrypts and sends a 1:1 text message over `libsignal` PQXDH/Double Ratchet.
     /// Persists immediately in SQLCipher, reuses an active call or pooled control connection
-    /// (or dials the peer directly over Iroh QUIC), and publishes to optional user-configured
-    /// Nostr/WebSocket relays if present.
+    /// (or dials the peer directly over Iroh QUIC), queues asynchronously if the peer is offline,
+    /// and publishes to optional user-configured Nostr/WebSocket relays if present.
     pub async fn send_chat_message(
         self: &Arc<Self>,
         peer_id: &str,
@@ -1007,6 +1043,10 @@ impl ScytaleCore {
             attachment_name: None,
             attachment_mime: None,
             attachment_size: None,
+            voice_duration_ms: None,
+            file_transfer_id: None,
+            file_transfer_status: None,
+            file_preview_jpeg: None,
         };
         self.vault.insert_chat_message(&record)?;
 
@@ -1015,8 +1055,9 @@ impl ScytaleCore {
         Ok(record)
     }
 
-    /// Encrypts and sends a 1:1 photo or document attachment (with optional text caption)
-    /// over `libsignal` PQXDH/Double Ratchet and stores the encrypted payload in SQLCipher.
+    /// Encrypts and sends a 1:1 photo, document, or asynchronous voice note attachment
+    /// (with optional text caption and voice duration in ms) over `libsignal` PQXDH/Double Ratchet
+    /// and stores the encrypted payload in SQLCipher.
     pub async fn send_chat_attachment(
         self: &Arc<Self>,
         peer_id: &str,
@@ -1024,13 +1065,14 @@ impl ScytaleCore {
         file_name: &str,
         mime_type: &str,
         data: Vec<u8>,
+        voice_duration_ms: Option<u32>,
     ) -> CoreResult<ChatMessageRecord> {
         if data.is_empty() {
             return Err(CoreError::InvalidState("attachment payload cannot be empty".into()));
         }
         if data.len() > MAX_CHAT_ATTACHMENT_BYTES {
             return Err(CoreError::InvalidState(format!(
-                "attachment exceeds {} MiB limit ({} bytes)",
+                "attachment exceeds {} MiB inline limit ({} bytes); use chunked file transfer",
                 MAX_CHAT_ATTACHMENT_BYTES / (1024 * 1024),
                 data.len()
             )));
@@ -1052,6 +1094,7 @@ impl ScytaleCore {
         } else {
             clean_mime.to_string()
         };
+        let clean_duration = voice_duration_ms.filter(|&d| d > 0);
         let size_bytes = data.len() as u64;
         let msg_id = Uuid::new_v4().to_string();
         let sent_at_ms = now_ms();
@@ -1061,6 +1104,7 @@ impl ScytaleCore {
             file_name: final_name.clone(),
             mime_type: final_mime.clone(),
             size_bytes,
+            voice_duration_ms: clean_duration,
             data,
         };
         let mut record = ChatMessageRecord {
@@ -1074,6 +1118,10 @@ impl ScytaleCore {
             attachment_name: Some(final_name),
             attachment_mime: Some(final_mime),
             attachment_size: Some(size_bytes),
+            voice_duration_ms: clean_duration,
+            file_transfer_id: None,
+            file_transfer_status: None,
+            file_preview_jpeg: None,
         };
         self.vault.insert_chat_attachment(&attachment)?;
         self.vault.insert_chat_message(&record)?;
@@ -1083,12 +1131,276 @@ impl ScytaleCore {
         Ok(record)
     }
 
-    /// Loads a stored E2EE chat attachment payload from SQLCipher by `message_id`.
-    pub fn get_chat_attachment(&self, message_id: &str) -> CoreResult<Option<ChatAttachmentRecord>> {
-        Ok(self.vault.get_chat_attachment(message_id)?)
+    /// Sends a 1:1 file from disk without loading large payloads into memory.
+    /// Files `<= INLINE_ATTACHMENT_THRESHOLD_BYTES` (4 MiB, when `!force_chunked`) ride inline
+    /// inside Signal `ChatEnvelope`; larger files (up to `MAX_CHUNKED_FILE_BYTES`, 100 MiB) are
+    /// encrypted chunk-by-chunk with per-file AES-256-GCM into `e2ee_blobs/` and offered via a
+    /// tiny Signal `FileOffer` pulled on demand over `/scytale/file/1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_chat_file_from_path(
+        self: &Arc<Self>,
+        peer_id: &str,
+        caption_utf8: &str,
+        file_name: &str,
+        mime_type: &str,
+        source_path: &Path,
+        voice_duration_ms: Option<u32>,
+        preview_jpeg: Option<Vec<u8>>,
+        force_chunked: bool,
+    ) -> CoreResult<ChatMessageRecord> {
+        let meta = std::fs::metadata(source_path)
+            .map_err(|e| CoreError::InvalidState(format!("unable to read file: {e}")))?;
+        let total_bytes = meta.len();
+        if total_bytes == 0 {
+            return Err(CoreError::InvalidState("file payload cannot be empty".into()));
+        }
+        if total_bytes > MAX_CHUNKED_FILE_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "file exceeds {} MiB limit ({total_bytes} bytes)",
+                MAX_CHUNKED_FILE_BYTES / (1024 * 1024)
+            )));
+        }
+
+        if !force_chunked && total_bytes <= INLINE_ATTACHMENT_THRESHOLD_BYTES {
+            let path_owned = source_path.to_path_buf();
+            let data = tokio::task::spawn_blocking(move || std::fs::read(&path_owned))
+                .await
+                .map_err(|e| CoreError::InvalidState(format!("file read join error: {e}")))?
+                .map_err(|e| CoreError::InvalidState(format!("failed to read file: {e}")))?;
+            return self
+                .send_chat_attachment(
+                    peer_id,
+                    caption_utf8,
+                    file_name,
+                    mime_type,
+                    data,
+                    voice_duration_ms,
+                )
+                .await;
+        }
+
+        let contact = self
+            .vault
+            .get_contact(peer_id)?
+            .ok_or_else(|| CoreError::ContactNotFound(peer_id.to_string()))?;
+
+        let final_name = normalize_file_name(file_name);
+        let final_mime = normalize_mime_type(mime_type);
+        let clean_preview = sanitize_preview_jpeg(preview_jpeg);
+        let msg_id = Uuid::new_v4().to_string();
+        let transfer_id = Uuid::new_v4().to_string();
+        let sent_at_ms = now_ms();
+
+        let ft = self
+            .encrypt_file_to_blob(
+                transfer_id.clone(),
+                msg_id.clone(),
+                contact.peer_id.clone(),
+                None,
+                final_name.clone(),
+                final_mime.clone(),
+                source_path,
+                clean_preview.clone(),
+                sent_at_ms,
+            )
+            .await?;
+
+        self.vault.upsert_file_transfer(&ft)?;
+        let mut record = ChatMessageRecord {
+            message_id: msg_id,
+            peer_id: contact.peer_id.clone(),
+            outgoing: true,
+            text_utf8: caption_utf8.trim().to_string(),
+            sent_at_ms,
+            delivery_state: ChatDeliveryState::Sending,
+            read_at_ms: Some(sent_at_ms),
+            attachment_name: Some(final_name),
+            attachment_mime: Some(final_mime),
+            attachment_size: Some(total_bytes),
+            voice_duration_ms: None,
+            file_transfer_id: Some(transfer_id),
+            file_transfer_status: Some(FileTransferStatus::Completed.as_str().to_string()),
+            file_preview_jpeg: clean_preview,
+        };
+        self.vault.insert_chat_message(&record)?;
+
+        let final_state = self.transmit_chat_record(&contact, &record).await;
+        record.delivery_state = final_state;
+        Ok(record)
     }
 
-    /// Retries sending a previously failed outgoing encrypted chat message.
+    /// Loads a stored E2EE chat attachment payload from SQLCipher (or decrypts a completed
+    /// chunked transfer if `<= MAX_CHAT_ATTACHMENT_BYTES`) by `message_id`.
+    pub fn get_chat_attachment(&self, message_id: &str) -> CoreResult<Option<ChatAttachmentRecord>> {
+        if let Some(inline) = self.vault.get_chat_attachment(message_id)? {
+            return Ok(Some(inline));
+        }
+        self.load_chunked_attachment_in_memory(message_id)
+    }
+
+    /// Looks up chunked E2EE file transfer metadata for `message_id`, if any.
+    pub fn get_file_transfer_by_message(
+        &self,
+        message_id: &str,
+    ) -> CoreResult<Option<FileTransferRecord>> {
+        Ok(self.vault.get_file_transfer_by_message(message_id)?)
+    }
+
+    /// Streams any 1:1 or group attachment (inline SQLCipher blob OR completed chunked E2EE blob)
+    /// directly into `dest_path` without holding huge files in memory. Returns `(file_name, mime_type, size_bytes)`.
+    pub fn decrypt_message_attachment_to_file(
+        &self,
+        message_id: &str,
+        is_group: bool,
+        dest_path: &Path,
+    ) -> CoreResult<(String, String, u64)> {
+        if let Some(inline) = if is_group {
+            self.vault.get_group_attachment(message_id)?
+        } else {
+            self.vault.get_chat_attachment(message_id)?
+        } {
+            if let Some(parent) = dest_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(dest_path, &inline.data)
+                .map_err(|e| CoreError::InvalidState(format!("export write failed: {e}")))?;
+            return Ok((inline.file_name, inline.mime_type, inline.size_bytes));
+        }
+
+        let ft = self
+            .vault
+            .get_file_transfer_by_message(message_id)?
+            .ok_or_else(|| CoreError::InvalidState("attachment not found in encrypted vault".into()))?;
+        if ft.status != FileTransferStatus::Completed {
+            return Err(CoreError::InvalidState(
+                "file has not been downloaded yet; tap to download first".into(),
+            ));
+        }
+        self.decrypt_transfer_blob_to_path(&ft, dest_path)?;
+        Ok((ft.file_name, ft.mime_type, ft.total_bytes))
+    }
+
+    /// Updates this device's advisory incoming photo quality preference (`0=NoPref, 1=Standard,
+    /// 2=High, 3=Original`) and broadcasts a Signal-encrypted `PeerMediaPreference` hint to
+    /// paired contacts asynchronously.
+    pub async fn set_local_media_preference(
+        self: &Arc<Self>,
+        preferred_photo_quality: u32,
+        preferred_max_inline_mb: u32,
+        broadcast_to_contacts: bool,
+    ) -> CoreResult<()> {
+        let clamped = preferred_photo_quality.min(3);
+        self.local_preferred_photo_quality
+            .store(clamped, Ordering::Relaxed);
+        if !broadcast_to_contacts {
+            return Ok(());
+        }
+        let contacts = self.vault.list_contacts()?;
+        let core = Arc::clone(self);
+        let max_mb = preferred_max_inline_mb.min(100);
+        tokio::spawn(async move {
+            let ctrl = ControlMessage {
+                message_id: Uuid::new_v4().to_string(),
+                payload: Some(Payload::PeerMediaPreference(PeerMediaPreference {
+                    preferred_photo_quality: clamped,
+                    preferred_max_inline_mb: max_mb,
+                    updated_at_ms: now_ms() as u64,
+                })),
+            };
+            for contact in contacts {
+                if core.shutdown.is_cancelled() {
+                    break;
+                }
+                let _ = core.deliver_control_envelope_to_peer(&contact, &ctrl, 0).await;
+            }
+        });
+        Ok(())
+    }
+
+    /// Pulls (or resumes) an offered chunked E2EE file transfer from the offering peer over
+    /// `/scytale/file/1`, authenticating every 256 KiB AES-256-GCM chunk + final SHA-256 digest.
+    pub async fn download_file_transfer(
+        self: &Arc<Self>,
+        transfer_id: &str,
+    ) -> CoreResult<FileTransferRecord> {
+        let ft = self
+            .vault
+            .get_file_transfer(transfer_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("file transfer {transfer_id} not found")))?;
+
+        let blob_path = self.vault.blob_path(&ft.transfer_id);
+        let expected_blob_len = expected_encrypted_blob_len(ft.total_bytes, ft.chunk_size, ft.total_chunks);
+        if ft.status == FileTransferStatus::Completed
+            && std::fs::metadata(&blob_path)
+                .map(|m| m.len() == expected_blob_len)
+                .unwrap_or(false)
+        {
+            self.emit_file_transfer_progress(&ft, ft.total_bytes, "completed", None);
+            return Ok(ft);
+        }
+
+        let contact = self
+            .vault
+            .get_contact(&ft.peer_id)?
+            .ok_or_else(|| CoreError::ContactNotFound(ft.peer_id.clone()))?;
+
+        // Determine safe resume chunk offset based on existing encrypted blob bytes on disk.
+        let chunk_stride = ft.chunk_size as u64 + FILE_AUTH_TAG_LEN as u64;
+        let existing_len = std::fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0);
+        let mut start_chunk = ft.completed_chunks.min(ft.total_chunks);
+        if start_chunk > 0 && existing_len < (start_chunk as u64) * chunk_stride {
+            start_chunk = 0;
+        }
+        let initial_bytes = ((start_chunk as u64) * (ft.chunk_size as u64)).min(ft.total_bytes);
+
+        self.vault
+            .update_file_transfer_progress(&ft.transfer_id, start_chunk, FileTransferStatus::Downloading)?;
+        self.emit_file_transfer_progress(&ft, initial_bytes, "downloading", None);
+
+        let result = self
+            .pull_file_transfer_inner(&contact, &ft, &blob_path, start_chunk)
+            .await;
+
+        match result {
+            Ok(()) => {
+                self.vault.update_file_transfer_progress(
+                    &ft.transfer_id,
+                    ft.total_chunks,
+                    FileTransferStatus::Completed,
+                )?;
+                let updated = self
+                    .vault
+                    .get_file_transfer(&ft.transfer_id)?
+                    .unwrap_or_else(|| {
+                        let mut c = ft.clone();
+                        c.completed_chunks = c.total_chunks;
+                        c.status = FileTransferStatus::Completed;
+                        c
+                    });
+                self.emit_file_transfer_progress(&updated, updated.total_bytes, "completed", None);
+                Ok(updated)
+            }
+            Err(err) => {
+                let current_chunks = self
+                    .vault
+                    .get_file_transfer(&ft.transfer_id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.completed_chunks)
+                    .unwrap_or(start_chunk);
+                let _ = self.vault.update_file_transfer_progress(
+                    &ft.transfer_id,
+                    current_chunks,
+                    FileTransferStatus::Failed,
+                );
+                let done_bytes = ((current_chunks as u64) * (ft.chunk_size as u64)).min(ft.total_bytes);
+                self.emit_file_transfer_progress(&ft, done_bytes, "failed", Some(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    /// Retries sending a previously failed/queued outgoing encrypted chat message.
     pub async fn retry_chat_message(
         self: &Arc<Self>,
         message_id: &str,
@@ -1130,23 +1442,813 @@ impl ScytaleCore {
         Ok(())
     }
 
+    // ---- Serverless E2EE Group Chat (Pairwise Signal PQXDH + Double Ratchet Mesh) ----
+
+    /// Creates a new serverless E2EE group chat and announces membership to all paired members.
+    pub async fn create_group(
+        self: &Arc<Self>,
+        name: &str,
+        member_peer_ids: Vec<String>,
+    ) -> CoreResult<GroupChatRecord> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(CoreError::InvalidState("group name cannot be empty".into()));
+        }
+        let local_peer = self.local_peer_id()?;
+        let mut unique_members = Vec::new();
+        for pid in member_peer_ids {
+            let t = pid.trim().to_string();
+            if !t.is_empty() && t != local_peer && !unique_members.contains(&t) {
+                unique_members.push(t);
+            }
+        }
+        if unique_members.is_empty() {
+            return Err(CoreError::InvalidState(
+                "select at least one paired contact to create a group".into(),
+            ));
+        }
+
+        let group_id = Uuid::new_v4().to_string();
+        let now = now_ms();
+        self.vault
+            .upsert_group(&group_id, clean_name, &unique_members, now)?;
+        let group = self
+            .vault
+            .get_group(&group_id)?
+            .ok_or_else(|| CoreError::InvalidState("failed loading newly created group".into()))?;
+
+        self.emit_sink().on_group_updated(group.clone());
+        let core = Arc::clone(self);
+        let group_clone = group.clone();
+        tokio::spawn(async move {
+            core.broadcast_group_control(&group_clone, "sync").await;
+        });
+        Ok(group)
+    }
+
+    /// Renames a group locally and synchronizes the updated title to all paired members.
+    pub async fn rename_group(
+        self: &Arc<Self>,
+        group_id: &str,
+        new_name: &str,
+    ) -> CoreResult<GroupChatRecord> {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidState("group name cannot be empty".into()));
+        }
+        if self.vault.get_group(group_id)?.is_none() {
+            return Err(CoreError::InvalidState(format!("group {group_id} not found")));
+        }
+        self.vault.rename_group(group_id, clean, now_ms())?;
+        let group = self
+            .vault
+            .get_group(group_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("group {group_id} not found")))?;
+        self.emit_sink().on_group_updated(group.clone());
+        let core = Arc::clone(self);
+        let group_clone = group.clone();
+        tokio::spawn(async move {
+            core.broadcast_group_control(&group_clone, "sync").await;
+        });
+        Ok(group)
+    }
+
+    /// Adds a paired contact to an existing serverless group and syncs the updated roster.
+    pub async fn add_group_member(
+        self: &Arc<Self>,
+        group_id: &str,
+        peer_id: &str,
+    ) -> CoreResult<GroupChatRecord> {
+        if self.vault.get_group(group_id)?.is_none() {
+            return Err(CoreError::InvalidState(format!("group {group_id} not found")));
+        }
+        if self.vault.get_contact(peer_id)?.is_none() {
+            return Err(CoreError::ContactNotFound(peer_id.to_string()));
+        }
+        self.vault.add_group_member(group_id, peer_id, now_ms())?;
+        let group = self
+            .vault
+            .get_group(group_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("group {group_id} not found")))?;
+        self.emit_sink().on_group_updated(group.clone());
+        let core = Arc::clone(self);
+        let group_clone = group.clone();
+        tokio::spawn(async move {
+            core.broadcast_group_control(&group_clone, "sync").await;
+        });
+        Ok(group)
+    }
+
+    /// Leaves a serverless group, notifying remaining members best-effort before erasing local state.
+    pub async fn leave_group(self: &Arc<Self>, group_id: &str) -> CoreResult<()> {
+        if let Some(group) = self.vault.get_group(group_id)? {
+            self.broadcast_group_control(&group, "leave").await;
+        }
+        self.vault.delete_group(group_id)?;
+        Ok(())
+    }
+
+    pub fn list_groups(&self) -> CoreResult<Vec<GroupChatRecord>> {
+        Ok(self.vault.list_groups()?)
+    }
+
+    pub fn get_group(&self, group_id: &str) -> CoreResult<Option<GroupChatRecord>> {
+        Ok(self.vault.get_group(group_id)?)
+    }
+
+    pub fn list_group_messages(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<GroupMessageRecord>> {
+        Ok(self.vault.list_group_messages(group_id, limit)?)
+    }
+
+    pub fn get_group_attachment(
+        &self,
+        message_id: &str,
+    ) -> CoreResult<Option<ChatAttachmentRecord>> {
+        if let Some(inline) = self.vault.get_group_attachment(message_id)? {
+            return Ok(Some(inline));
+        }
+        self.load_chunked_attachment_in_memory(message_id)
+    }
+
+    pub fn mark_group_read(&self, group_id: &str) -> CoreResult<()> {
+        self.vault.mark_group_read(group_id, now_ms())?;
+        if let Ok(Some(group)) = self.vault.get_group(group_id) {
+            self.emit_sink().on_group_updated(group);
+        }
+        Ok(())
+    }
+
+    /// Sends an E2EE text message to all members of `group_id` over pairwise Signal sessions.
+    pub async fn send_group_message(
+        self: &Arc<Self>,
+        group_id: &str,
+        text_utf8: &str,
+    ) -> CoreResult<GroupMessageRecord> {
+        let trimmed = text_utf8.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidState("message text cannot be empty".into()));
+        }
+        let group = self
+            .vault
+            .get_group(group_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("group {group_id} not found")))?;
+        let local = self.local_device()?;
+        let local_peer = self.local_peer_id()?;
+
+        let msg_id = Uuid::new_v4().to_string();
+        let sent_at_ms = now_ms();
+        let mut record = GroupMessageRecord {
+            message_id: msg_id,
+            group_id: group.group_id.clone(),
+            sender_peer_id: local_peer,
+            sender_alias: local.display_name,
+            outgoing: true,
+            text_utf8: trimmed.to_string(),
+            sent_at_ms,
+            delivery_state: ChatDeliveryState::Sending,
+            read_at_ms: Some(sent_at_ms),
+            attachment_name: None,
+            attachment_mime: None,
+            attachment_size: None,
+            voice_duration_ms: None,
+            file_transfer_id: None,
+            file_transfer_status: None,
+            file_preview_jpeg: None,
+        };
+        self.vault.insert_group_message(&record)?;
+
+        let final_state = self.transmit_group_record(&group, &record).await;
+        record.delivery_state = final_state;
+        if let Ok(Some(updated)) = self.vault.get_group(&group.group_id) {
+            self.emit_sink().on_group_updated(updated);
+        }
+        Ok(record)
+    }
+
+    /// Sends an E2EE photo, document, or asynchronous voice note to all members of `group_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_group_attachment(
+        self: &Arc<Self>,
+        group_id: &str,
+        caption_utf8: &str,
+        file_name: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+        voice_duration_ms: Option<u32>,
+    ) -> CoreResult<GroupMessageRecord> {
+        if data.is_empty() {
+            return Err(CoreError::InvalidState("attachment payload cannot be empty".into()));
+        }
+        if data.len() > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "attachment exceeds {} MiB inline limit ({} bytes); use chunked file transfer",
+                MAX_CHAT_ATTACHMENT_BYTES / (1024 * 1024),
+                data.len()
+            )));
+        }
+        let group = self
+            .vault
+            .get_group(group_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("group {group_id} not found")))?;
+        let local = self.local_device()?;
+        let local_peer = self.local_peer_id()?;
+
+        let final_name = normalize_file_name(file_name);
+        let final_mime = normalize_mime_type(mime_type);
+        let clean_duration = voice_duration_ms.filter(|&d| d > 0);
+        let size_bytes = data.len() as u64;
+        let msg_id = Uuid::new_v4().to_string();
+        let sent_at_ms = now_ms();
+
+        let attachment = ChatAttachmentRecord {
+            message_id: msg_id.clone(),
+            file_name: final_name.clone(),
+            mime_type: final_mime.clone(),
+            size_bytes,
+            voice_duration_ms: clean_duration,
+            data,
+        };
+        let mut record = GroupMessageRecord {
+            message_id: msg_id,
+            group_id: group.group_id.clone(),
+            sender_peer_id: local_peer,
+            sender_alias: local.display_name,
+            outgoing: true,
+            text_utf8: caption_utf8.trim().to_string(),
+            sent_at_ms,
+            delivery_state: ChatDeliveryState::Sending,
+            read_at_ms: Some(sent_at_ms),
+            attachment_name: Some(final_name),
+            attachment_mime: Some(final_mime),
+            attachment_size: Some(size_bytes),
+            voice_duration_ms: clean_duration,
+            file_transfer_id: None,
+            file_transfer_status: None,
+            file_preview_jpeg: None,
+        };
+        self.vault.insert_group_attachment(&attachment)?;
+        self.vault.insert_group_message(&record)?;
+
+        let final_state = self.transmit_group_record(&group, &record).await;
+        record.delivery_state = final_state;
+        if let Ok(Some(updated)) = self.vault.get_group(&group.group_id) {
+            self.emit_sink().on_group_updated(updated);
+        }
+        Ok(record)
+    }
+
+    /// Sends a group file from disk; small payloads (`<= 4 MiB`, when `!force_chunked`) travel
+    /// inline, while larger files (up to 100 MiB) are encrypted once into `e2ee_blobs/` and fanned
+    /// out as tiny Signal `FileOffer`s pulled directly by each group member over `/scytale/file/1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_group_file_from_path(
+        self: &Arc<Self>,
+        group_id: &str,
+        caption_utf8: &str,
+        file_name: &str,
+        mime_type: &str,
+        source_path: &Path,
+        voice_duration_ms: Option<u32>,
+        preview_jpeg: Option<Vec<u8>>,
+        force_chunked: bool,
+    ) -> CoreResult<GroupMessageRecord> {
+        let meta = std::fs::metadata(source_path)
+            .map_err(|e| CoreError::InvalidState(format!("unable to read file: {e}")))?;
+        let total_bytes = meta.len();
+        if total_bytes == 0 {
+            return Err(CoreError::InvalidState("file payload cannot be empty".into()));
+        }
+        if total_bytes > MAX_CHUNKED_FILE_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "file exceeds {} MiB limit ({total_bytes} bytes)",
+                MAX_CHUNKED_FILE_BYTES / (1024 * 1024)
+            )));
+        }
+
+        if !force_chunked && total_bytes <= INLINE_ATTACHMENT_THRESHOLD_BYTES {
+            let path_owned = source_path.to_path_buf();
+            let data = tokio::task::spawn_blocking(move || std::fs::read(&path_owned))
+                .await
+                .map_err(|e| CoreError::InvalidState(format!("file read join error: {e}")))?
+                .map_err(|e| CoreError::InvalidState(format!("failed to read file: {e}")))?;
+            return self
+                .send_group_attachment(
+                    group_id,
+                    caption_utf8,
+                    file_name,
+                    mime_type,
+                    data,
+                    voice_duration_ms,
+                )
+                .await;
+        }
+
+        let group = self
+            .vault
+            .get_group(group_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("group {group_id} not found")))?;
+        let local = self.local_device()?;
+        let local_peer = self.local_peer_id()?;
+
+        let final_name = normalize_file_name(file_name);
+        let final_mime = normalize_mime_type(mime_type);
+        let clean_preview = sanitize_preview_jpeg(preview_jpeg);
+        let msg_id = Uuid::new_v4().to_string();
+        let transfer_id = Uuid::new_v4().to_string();
+        let sent_at_ms = now_ms();
+
+        let ft = self
+            .encrypt_file_to_blob(
+                transfer_id.clone(),
+                msg_id.clone(),
+                local_peer.clone(),
+                Some(group.group_id.clone()),
+                final_name.clone(),
+                final_mime.clone(),
+                source_path,
+                clean_preview.clone(),
+                sent_at_ms,
+            )
+            .await?;
+
+        self.vault.upsert_file_transfer(&ft)?;
+        let mut record = GroupMessageRecord {
+            message_id: msg_id,
+            group_id: group.group_id.clone(),
+            sender_peer_id: local_peer,
+            sender_alias: local.display_name,
+            outgoing: true,
+            text_utf8: caption_utf8.trim().to_string(),
+            sent_at_ms,
+            delivery_state: ChatDeliveryState::Sending,
+            read_at_ms: Some(sent_at_ms),
+            attachment_name: Some(final_name),
+            attachment_mime: Some(final_mime),
+            attachment_size: Some(total_bytes),
+            voice_duration_ms: None,
+            file_transfer_id: Some(transfer_id),
+            file_transfer_status: Some(FileTransferStatus::Completed.as_str().to_string()),
+            file_preview_jpeg: clean_preview,
+        };
+        self.vault.insert_group_message(&record)?;
+
+        let final_state = self.transmit_group_record(&group, &record).await;
+        record.delivery_state = final_state;
+        if let Ok(Some(updated)) = self.vault.get_group(&group.group_id) {
+            self.emit_sink().on_group_updated(updated);
+        }
+        Ok(record)
+    }
+
+    /// Retries sending a queued/failed outgoing group message to any unreachable members.
+    pub async fn retry_group_message(
+        self: &Arc<Self>,
+        message_id: &str,
+    ) -> CoreResult<GroupMessageRecord> {
+        let mut record = self
+            .vault
+            .get_group_message(message_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("group message {message_id} not found")))?;
+        if !record.outgoing {
+            return Err(CoreError::InvalidState("cannot retry incoming group message".into()));
+        }
+        let group = self
+            .vault
+            .get_group(&record.group_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("group {} not found", record.group_id)))?;
+        let _ = self
+            .vault
+            .update_group_delivery_state(&record.message_id, ChatDeliveryState::Sending);
+        let final_state = self.transmit_group_record(&group, &record).await;
+        record.delivery_state = final_state;
+        Ok(record)
+    }
+
+    /// Flushes all locally queued offline 1:1 messages, voice notes, and group messages for all peers.
+    pub async fn flush_all_pending_deliveries(self: &Arc<Self>) -> usize {
+        let peers = match self.vault.list_all_pending_target_peers() {
+            Ok(p) => p,
+            Err(_) => return 0,
+        };
+        let mut delivered_total = 0;
+        for peer_id in peers {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            delivered_total += self.flush_pending_deliveries_for_peer(&peer_id).await;
+        }
+        delivered_total
+    }
+
+    /// Flushes all queued offline 1:1 and group messages/voice notes waiting for `peer_id`.
+    pub async fn flush_pending_deliveries_for_peer(self: &Arc<Self>, peer_id: &str) -> usize {
+        {
+            let mut active = self.flushing_peers.lock().expect("flushing_peers mutex");
+            if !active.insert(peer_id.to_string()) {
+                return 0;
+            }
+        }
+        let delivered = self.flush_pending_deliveries_for_peer_inner(peer_id).await;
+        if let Ok(mut active) = self.flushing_peers.lock() {
+            active.remove(peer_id);
+        }
+        delivered
+    }
+
+    fn flush_pending_deliveries_for_peer_inner<'a>(
+        self: &'a Arc<Self>,
+        peer_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
+        Box::pin(async move {
+        let pending = match self.vault.list_pending_deliveries_for_peer(peer_id) {
+            Ok(list) if !list.is_empty() => list,
+            _ => return 0,
+        };
+        let Some(contact) = self.vault.get_contact(peer_id).ok().flatten() else {
+            return 0;
+        };
+
+        info!(
+            "flushing {} queued offline item(s) to peer {}",
+            pending.len(),
+            &peer_id[..peer_id.len().min(12)]
+        );
+        let mut delivered = 0usize;
+        for item in pending {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            match item.group_id {
+                None => {
+                    let Some(record) = self.vault.get_chat_message(&item.message_id).ok().flatten()
+                    else {
+                        let _ = self.vault.remove_pending_delivery(peer_id, &item.message_id);
+                        continue;
+                    };
+                    let state = self.transmit_chat_record(&contact, &record).await;
+                    if matches!(state, ChatDeliveryState::Sent | ChatDeliveryState::Delivered) {
+                        delivered += 1;
+                    } else {
+                        // Peer is still unreachable; keep remaining items queued for next reconnect.
+                        break;
+                    }
+                }
+                Some(ref gid) => {
+                    let Some(group) = self.vault.get_group(gid).ok().flatten() else {
+                        let _ = self.vault.remove_pending_delivery(peer_id, &item.message_id);
+                        continue;
+                    };
+                    let Some(record) = self.vault.get_group_message(&item.message_id).ok().flatten()
+                    else {
+                        let _ = self.vault.remove_pending_delivery(peer_id, &item.message_id);
+                        continue;
+                    };
+                    let wire_members = self.build_wire_group_members(&group);
+                    let att = self.vault.get_group_attachment(&record.message_id).ok().flatten();
+                    let (quic_ok, relay_ok) = self
+                        .transmit_group_envelope_to_peer(
+                            &contact,
+                            &group,
+                            &record,
+                            &wire_members,
+                            att.as_ref(),
+                        )
+                        .await;
+                    if quic_ok || relay_ok {
+                        if quic_ok {
+                            let _ = self.vault.remove_pending_delivery(peer_id, &item.message_id);
+                        }
+                        if record.delivery_state == ChatDeliveryState::Failed {
+                            let _ = self
+                                .vault
+                                .update_group_delivery_state(&record.message_id, ChatDeliveryState::Sent);
+                            self.emit_sink().on_group_delivery_updated(
+                                group.group_id.clone(),
+                                record.message_id.clone(),
+                                ChatDeliveryState::Sent,
+                            );
+                        }
+                        delivered += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        delivered
+        })
+    }
+
+    fn build_wire_group_members(&self, group: &GroupChatRecord) -> Vec<String> {
+        let mut members = Vec::with_capacity(group.member_peer_ids.len() + 1);
+        if let Ok(local_peer) = self.local_peer_id() {
+            members.push(local_peer);
+        }
+        for m in &group.member_peer_ids {
+            if !members.contains(m) {
+                members.push(m.clone());
+            }
+        }
+        members
+    }
+
+    async fn broadcast_group_control(self: &Arc<Self>, group: &GroupChatRecord, action: &str) {
+        let wire_members = self.build_wire_group_members(group);
+        let local_pref = self.local_preferred_photo_quality.load(Ordering::Relaxed);
+        for peer_id in &group.member_peer_ids {
+            let Ok(Some(contact)) = self.vault.get_contact(peer_id) else {
+                continue;
+            };
+            let ctrl_msg = ControlMessage {
+                message_id: Uuid::new_v4().to_string(),
+                payload: Some(Payload::ChatEnvelope(ChatEnvelope {
+                    thread_id: group.group_id.clone(),
+                    text_utf8: String::new(),
+                    sent_at_ms: now_ms() as u64,
+                    is_delivery_receipt: false,
+                    ack_message_id: String::new(),
+                    attachment_name: String::new(),
+                    attachment_mime: String::new(),
+                    attachment_bytes: Vec::new(),
+                    attachment_size: 0,
+                    group_id: group.group_id.clone(),
+                    group_name: group.name.clone(),
+                    group_member_peer_ids: wire_members.clone(),
+                    voice_duration_ms: 0,
+                    is_group_control: true,
+                    group_control_action: action.to_string(),
+                    file_transfer_id: String::new(),
+                    file_key: Vec::new(),
+                    file_nonce: Vec::new(),
+                    file_sha256: Vec::new(),
+                    file_chunk_size: 0,
+                    file_preview_jpeg: Vec::new(),
+                    sender_preferred_photo_quality: local_pref,
+                })),
+            };
+            let _ = self
+                .deliver_control_envelope_to_peer(&contact, &ctrl_msg, 0)
+                .await;
+        }
+    }
+
+    async fn transmit_group_record(
+        self: &Arc<Self>,
+        group: &GroupChatRecord,
+        record: &GroupMessageRecord,
+    ) -> ChatDeliveryState {
+        let stored_attachment = self
+            .vault
+            .get_group_attachment(&record.message_id)
+            .ok()
+            .flatten();
+        let wire_members = self.build_wire_group_members(group);
+
+        let mut any_sent = false;
+        let mut paired_count = 0usize;
+        for peer_id in &group.member_peer_ids {
+            let Ok(Some(contact)) = self.vault.get_contact(peer_id) else {
+                debug!("skipping unpaired group member {peer_id} during fan-out");
+                continue;
+            };
+            paired_count += 1;
+            let (quic_ok, relay_ok) = self
+                .transmit_group_envelope_to_peer(
+                    &contact,
+                    group,
+                    record,
+                    &wire_members,
+                    stored_attachment.as_ref(),
+                )
+                .await;
+            if quic_ok {
+                let _ = self
+                    .vault
+                    .remove_pending_delivery(&contact.peer_id, &record.message_id);
+                any_sent = true;
+            } else {
+                let _ = self.vault.enqueue_pending_delivery(
+                    &contact.peer_id,
+                    &record.message_id,
+                    Some(&group.group_id),
+                    now_ms(),
+                );
+                if relay_ok {
+                    any_sent = true;
+                }
+            }
+        }
+
+        let next_state = if any_sent || paired_count == 0 {
+            ChatDeliveryState::Sent
+        } else {
+            ChatDeliveryState::Failed
+        };
+
+        let current = self
+            .vault
+            .get_group_message(&record.message_id)
+            .ok()
+            .flatten()
+            .map(|m| m.delivery_state);
+        if current == Some(ChatDeliveryState::Delivered) {
+            ChatDeliveryState::Delivered
+        } else {
+            let _ = self
+                .vault
+                .update_group_delivery_state(&record.message_id, next_state);
+            self.emit_sink().on_group_delivery_updated(
+                group.group_id.clone(),
+                record.message_id.clone(),
+                next_state,
+            );
+            next_state
+        }
+    }
+
+    async fn transmit_group_envelope_to_peer(
+        self: &Arc<Self>,
+        contact: &ContactRecord,
+        group: &GroupChatRecord,
+        record: &GroupMessageRecord,
+        wire_members: &[String],
+        attachment: Option<&ChatAttachmentRecord>,
+    ) -> (bool, bool) {
+        let local_pref = self.local_preferred_photo_quality.load(Ordering::Relaxed);
+        let stored_ft = if attachment.is_none() {
+            self.vault
+                .get_file_transfer_by_message(&record.message_id)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let (
+            attachment_name,
+            attachment_mime,
+            attachment_bytes,
+            attachment_size,
+            voice_duration_ms,
+            file_transfer_id,
+            file_key,
+            file_nonce,
+            file_sha256,
+            file_chunk_size,
+            file_preview_jpeg,
+        ) = if let Some(att) = attachment {
+            (
+                att.file_name.clone(),
+                att.mime_type.clone(),
+                att.data.clone(),
+                att.size_bytes,
+                att.voice_duration_ms.or(record.voice_duration_ms).unwrap_or(0),
+                String::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0u32,
+                Vec::new(),
+            )
+        } else if let Some(ft) = stored_ft {
+            (
+                ft.file_name,
+                ft.mime_type,
+                Vec::new(),
+                ft.total_bytes,
+                0u32,
+                ft.transfer_id,
+                ft.file_key.to_vec(),
+                ft.file_nonce.to_vec(),
+                ft.file_sha256.to_vec(),
+                ft.chunk_size,
+                ft.preview_jpeg.unwrap_or_default(),
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                Vec::new(),
+                0u64,
+                record.voice_duration_ms.unwrap_or(0),
+                String::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0u32,
+                Vec::new(),
+            )
+        };
+        let payload_len = attachment_bytes.len() + file_preview_jpeg.len();
+        let ctrl_msg = ControlMessage {
+            message_id: record.message_id.clone(),
+            payload: Some(Payload::ChatEnvelope(ChatEnvelope {
+                thread_id: group.group_id.clone(),
+                text_utf8: record.text_utf8.clone(),
+                sent_at_ms: record.sent_at_ms.max(0) as u64,
+                is_delivery_receipt: false,
+                ack_message_id: String::new(),
+                attachment_name,
+                attachment_mime,
+                attachment_bytes,
+                attachment_size,
+                group_id: group.group_id.clone(),
+                group_name: group.name.clone(),
+                group_member_peer_ids: wire_members.to_vec(),
+                voice_duration_ms,
+                is_group_control: false,
+                group_control_action: String::new(),
+                file_transfer_id,
+                file_key,
+                file_nonce,
+                file_sha256,
+                file_chunk_size,
+                file_preview_jpeg,
+                sender_preferred_photo_quality: local_pref,
+            })),
+        };
+        self.deliver_control_envelope_to_peer(contact, &ctrl_msg, payload_len)
+            .await
+    }
+
     async fn transmit_chat_record(
         self: &Arc<Self>,
         contact: &ContactRecord,
         record: &ChatMessageRecord,
     ) -> ChatDeliveryState {
+        let local_pref = self.local_preferred_photo_quality.load(Ordering::Relaxed);
         let stored_attachment = self
             .vault
             .get_chat_attachment(&record.message_id)
             .ok()
             .flatten();
-        let has_attachment = stored_attachment.is_some();
-        let (attachment_name, attachment_mime, attachment_bytes, attachment_size) =
-            match stored_attachment {
-                Some(att) => (att.file_name, att.mime_type, att.data, att.size_bytes),
-                None => (String::new(), String::new(), Vec::new(), 0),
-            };
-        let payload_bytes_len = attachment_bytes.len();
+        let stored_ft = if stored_attachment.is_none() {
+            self.vault
+                .get_file_transfer_by_message(&record.message_id)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let (
+            attachment_name,
+            attachment_mime,
+            attachment_bytes,
+            attachment_size,
+            voice_duration_ms,
+            file_transfer_id,
+            file_key,
+            file_nonce,
+            file_sha256,
+            file_chunk_size,
+            file_preview_jpeg,
+        ) = if let Some(att) = stored_attachment {
+            (
+                att.file_name,
+                att.mime_type,
+                att.data,
+                att.size_bytes,
+                att.voice_duration_ms.or(record.voice_duration_ms).unwrap_or(0),
+                String::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0u32,
+                Vec::new(),
+            )
+        } else if let Some(ft) = stored_ft {
+            (
+                ft.file_name,
+                ft.mime_type,
+                Vec::new(),
+                ft.total_bytes,
+                0u32,
+                ft.transfer_id,
+                ft.file_key.to_vec(),
+                ft.file_nonce.to_vec(),
+                ft.file_sha256.to_vec(),
+                ft.chunk_size,
+                ft.preview_jpeg.unwrap_or_default(),
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                Vec::new(),
+                0u64,
+                record.voice_duration_ms.unwrap_or(0),
+                String::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0u32,
+                Vec::new(),
+            )
+        };
+        let payload_bytes_len = attachment_bytes.len() + file_preview_jpeg.len();
         let ctrl_msg = ControlMessage {
             message_id: record.message_id.clone(),
             payload: Some(Payload::ChatEnvelope(ChatEnvelope {
@@ -1159,67 +2261,38 @@ impl ScytaleCore {
                 attachment_mime,
                 attachment_bytes,
                 attachment_size,
+                group_id: String::new(),
+                group_name: String::new(),
+                group_member_peer_ids: Vec::new(),
+                voice_duration_ms,
+                is_group_control: false,
+                group_control_action: String::new(),
+                file_transfer_id,
+                file_key,
+                file_nonce,
+                file_sha256,
+                file_chunk_size,
+                file_preview_jpeg,
+                sender_preferred_photo_quality: local_pref,
             })),
         };
-        let env = match self.encrypt_control_message(contact, &ctrl_msg) {
-            Ok(e) => e,
-            Err(e) => {
-                warn!("chat encrypt failed for {}: {e}", contact.peer_id);
-                let _ = self
-                    .vault
-                    .update_chat_delivery_state(&record.message_id, ChatDeliveryState::Failed);
-                self.emit_sink().on_chat_delivery_updated(
-                    contact.peer_id.clone(),
-                    record.message_id.clone(),
-                    ChatDeliveryState::Failed,
-                );
-                return ChatDeliveryState::Failed;
-            }
-        };
 
-        // Best-effort publish to any user-configured serverless signaling relays for small payloads
-        // (large encrypted photos/docs travel over direct/Iroh QUIC streams instead of Nostr relays).
-        let relay_eligible = payload_bytes_len <= 48 * 1024;
-        let has_relays =
-            relay_eligible && !self.get_active_network_profile().signaling_endpoints.is_empty();
-        if has_relays {
-            self.publish_serverless_ring(contact, &env);
-        }
+        let (delivered_over_quic, has_relays) = self
+            .deliver_control_envelope_to_peer(contact, &ctrl_msg, payload_bytes_len)
+            .await;
 
-        let quic_timeout = if has_attachment {
-            Duration::from_secs(20)
+        if delivered_over_quic {
+            let _ = self
+                .vault
+                .remove_pending_delivery(&contact.peer_id, &record.message_id);
         } else {
-            Duration::from_secs(6)
-        };
-        let delivered_over_quic = match self.get_or_dial_peer_control_conn(contact).await {
-            Ok(conn) => {
-                match tokio::time::timeout(quic_timeout, send_wire_envelope(&conn, &env)).await {
-                    Ok(Ok(())) => true,
-                    Ok(Err(e)) => {
-                        warn!(
-                            "chat QUIC send failed to {} ({e}); retrying fresh dial",
-                            contact.peer_id
-                        );
-                        self.evict_chat_conn(&contact.peer_id, conn.stable_id());
-                        if let Ok(fresh) = self.dial_and_cache_chat_conn(contact).await {
-                            tokio::time::timeout(quic_timeout, send_wire_envelope(&fresh, &env))
-                                .await
-                                .is_ok_and(|r| r.is_ok())
-                        } else {
-                            false
-                        }
-                    }
-                    Err(_) => {
-                        warn!("chat QUIC send timed out to {}", contact.peer_id);
-                        false
-                    }
-                }
-            }
-            Err(e) => {
-                warn!("chat QUIC dial failed to {}: {e}", contact.peer_id);
-                false
-            }
-        };
+            let _ = self.vault.enqueue_pending_delivery(
+                &contact.peer_id,
+                &record.message_id,
+                None,
+                now_ms(),
+            );
+        }
 
         let next_state = if delivered_over_quic || has_relays {
             info!(
@@ -1250,6 +2323,98 @@ impl ScytaleCore {
                 next_state,
             );
             next_state
+        }
+    }
+
+    /// Encrypts and delivers a control envelope to `contact` via QUIC (reusing or dialing a live
+    /// control connection) and optionally via user-configured Nostr/WebSocket signaling relays for
+    /// small payloads. Avoids advancing the Signal Double Ratchet if no relay is configured and
+    /// the peer is currently unreachable over QUIC.
+    async fn deliver_control_envelope_to_peer(
+        self: &Arc<Self>,
+        contact: &ContactRecord,
+        ctrl_msg: &ControlMessage,
+        payload_bytes_len: usize,
+    ) -> (bool, bool) {
+        let relay_eligible = payload_bytes_len <= 48 * 1024;
+        let has_relays =
+            relay_eligible && !self.get_active_network_profile().signaling_endpoints.is_empty();
+        let quic_timeout = if payload_bytes_len > 0 {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(6)
+        };
+
+        // When no external relay is configured, dial first so offline peers do not advance
+        // the Signal Double Ratchet chain unnecessarily.
+        if !has_relays {
+            let conn = match self.get_or_dial_peer_control_conn(contact).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("chat QUIC dial failed to {}: {e}", contact.peer_id);
+                    return (false, false);
+                }
+            };
+            let env = match self.encrypt_control_message(contact, ctrl_msg) {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("chat encrypt failed for {}: {e}", contact.peer_id);
+                    return (false, false);
+                }
+            };
+            let ok = self.send_envelope_with_reconnect(contact, conn, &env, quic_timeout).await;
+            return (ok, false);
+        }
+
+        let env = match self.encrypt_control_message(contact, ctrl_msg) {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("chat encrypt failed for {}: {e}", contact.peer_id);
+                return (false, false);
+            }
+        };
+        self.publish_serverless_ring(contact, &env);
+
+        let delivered_over_quic = match self.get_or_dial_peer_control_conn(contact).await {
+            Ok(conn) => {
+                self.send_envelope_with_reconnect(contact, conn, &env, quic_timeout)
+                    .await
+            }
+            Err(e) => {
+                warn!("chat QUIC dial failed to {}: {e}", contact.peer_id);
+                false
+            }
+        };
+        (delivered_over_quic, true)
+    }
+
+    async fn send_envelope_with_reconnect(
+        self: &Arc<Self>,
+        contact: &ContactRecord,
+        conn: Connection,
+        env: &WireEnvelope,
+        quic_timeout: Duration,
+    ) -> bool {
+        match tokio::time::timeout(quic_timeout, send_wire_envelope(&conn, env)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                warn!(
+                    "chat QUIC send failed to {} ({e}); retrying fresh dial",
+                    contact.peer_id
+                );
+                self.evict_chat_conn(&contact.peer_id, conn.stable_id());
+                if let Ok(fresh) = self.dial_and_cache_chat_conn(contact).await {
+                    tokio::time::timeout(quic_timeout, send_wire_envelope(&fresh, env))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                } else {
+                    false
+                }
+            }
+            Err(_) => {
+                warn!("chat QUIC send timed out to {}", contact.peer_id);
+                false
+            }
         }
     }
 
@@ -1376,6 +2541,13 @@ impl ScytaleCore {
                             conn.remote_id()
                         );
                         core_conn.handle_incoming_moq_connection(conn).await;
+                    } else if alpn == FILE_TRANSFER_ALPN {
+                        info!(
+                            "accepted E2EE file transfer conn id={} from {}",
+                            conn.stable_id(),
+                            conn.remote_id()
+                        );
+                        core_conn.handle_incoming_file_connection(conn).await;
                     } else {
                         debug!("closing unknown ALPN connection");
                         conn.close(1u32.into(), b"unknown-alpn");
@@ -1389,6 +2561,24 @@ impl ScytaleCore {
         let remote_ep = conn.remote_id();
         let remote_ep_bytes = *remote_ep.as_bytes();
         let conn_id = conn.stable_id();
+
+        // If this QUIC TLS-authenticated EndpointId matches a paired contact, cache the live
+        // control connection and immediately flush any queued offline messages/voice notes.
+        if let Ok(contacts) = self.vault.list_contacts()
+            && let Some(matched) = contacts
+                .into_iter()
+                .find(|c| c.iroh_endpoint_id == remote_ep_bytes)
+        {
+            if let Ok(mut guard) = self.peer_chat_conns.write() {
+                guard.insert(matched.peer_id.clone(), conn.clone());
+            }
+            let core_flush = Arc::clone(self);
+            let peer_to_flush = matched.peer_id;
+            tokio::spawn(async move {
+                let _ = core_flush.flush_pending_deliveries_for_peer(&peer_to_flush).await;
+            });
+        }
+
         loop {
             let env = tokio::select! {
                 _ = self.shutdown.cancelled() => break,
@@ -1537,6 +2727,19 @@ impl ScytaleCore {
             Payload::PrekeyReplenish(_) => {
                 debug!("received prekey replenish control payload");
             }
+            Payload::PeerMediaPreference(pref) => {
+                let sender_key = IdentityKey::decode(&env.sender_identity_key)?;
+                let peer_id = peer_id_from_identity_key(&sender_key);
+                if let Some(contact) = self.vault.get_contact(&peer_id)?
+                    && contact.iroh_endpoint_id == remote_ep_bytes
+                {
+                    let clamped = pref.preferred_photo_quality.min(3);
+                    self.vault
+                        .set_contact_preferred_photo_quality(&peer_id, clamped)?;
+                    self.emit_sink()
+                        .on_peer_media_preference_changed(peer_id, clamped);
+                }
+            }
         }
         Ok(())
     }
@@ -1569,16 +2772,47 @@ impl ScytaleCore {
         if chat.is_delivery_receipt {
             let ack_id = chat.ack_message_id;
             if !ack_id.is_empty() {
-                let _ = self
-                    .vault
-                    .update_chat_delivery_state(&ack_id, ChatDeliveryState::Delivered);
-                self.emit_sink().on_chat_delivery_updated(
-                    peer_id,
-                    ack_id,
-                    ChatDeliveryState::Delivered,
-                );
+                let _ = self.vault.remove_pending_delivery(&peer_id, &ack_id);
+                if !chat.group_id.is_empty() {
+                    let remaining = self
+                        .vault
+                        .count_pending_deliveries_for_message(&ack_id)
+                        .unwrap_or(0);
+                    if remaining == 0 {
+                        let _ = self
+                            .vault
+                            .update_group_delivery_state(&ack_id, ChatDeliveryState::Delivered);
+                        self.emit_sink().on_group_delivery_updated(
+                            chat.group_id,
+                            ack_id,
+                            ChatDeliveryState::Delivered,
+                        );
+                    }
+                } else {
+                    let _ = self
+                        .vault
+                        .update_chat_delivery_state(&ack_id, ChatDeliveryState::Delivered);
+                    self.emit_sink().on_chat_delivery_updated(
+                        peer_id,
+                        ack_id,
+                        ChatDeliveryState::Delivered,
+                    );
+                }
             }
             return Ok(());
+        }
+
+        // Option 3: Update contact's piggybacked incoming photo quality preference if changed.
+        if chat.sender_preferred_photo_quality <= 3
+            && chat.sender_preferred_photo_quality != contact.preferred_photo_quality
+        {
+            let _ = self
+                .vault
+                .set_contact_preferred_photo_quality(&peer_id, chat.sender_preferred_photo_quality);
+            self.emit_sink().on_peer_media_preference_changed(
+                peer_id.clone(),
+                chat.sender_preferred_photo_quality,
+            );
         }
 
         let sent_at_ms = if chat.sent_at_ms > 0 {
@@ -1586,6 +2820,175 @@ impl ScytaleCore {
         } else {
             now_ms()
         };
+        let voice_duration_ms = if chat.voice_duration_ms > 0 {
+            Some(chat.voice_duration_ms)
+        } else {
+            None
+        };
+        let local_pref = self.local_preferred_photo_quality.load(Ordering::Relaxed);
+
+        // Branch for serverless E2EE group chat envelopes (control or content)
+        if !chat.group_id.is_empty() {
+            let local_peer = self.local_peer_id()?;
+            let mut remote_members: Vec<String> = chat
+                .group_member_peer_ids
+                .iter()
+                .filter(|m| !m.trim().is_empty() && *m != &local_peer)
+                .cloned()
+                .collect();
+            if !remote_members.contains(&peer_id) {
+                remote_members.push(peer_id.clone());
+            }
+
+            if chat.is_group_control {
+                match chat.group_control_action.as_str() {
+                    "leave" => {
+                        self.vault
+                            .remove_group_member(&chat.group_id, &peer_id, sent_at_ms)?;
+                        if let Some(updated) = self.vault.get_group(&chat.group_id)? {
+                            self.emit_sink().on_group_updated(updated);
+                        }
+                    }
+                    _ => {
+                        self.vault.upsert_group(
+                            &chat.group_id,
+                            &chat.group_name,
+                            &remote_members,
+                            sent_at_ms,
+                        )?;
+                        if let Some(updated) = self.vault.get_group(&chat.group_id)? {
+                            self.emit_sink().on_group_updated(updated);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            // Ensure group exists and member roster is up to date even if "sync" arrived offline.
+            self.vault.upsert_group(
+                &chat.group_id,
+                &chat.group_name,
+                &remote_members,
+                sent_at_ms,
+            )?;
+
+            let mut file_transfer_id: Option<String> = None;
+            let mut file_transfer_status: Option<String> = None;
+            let mut file_preview_jpeg: Option<Vec<u8>> = None;
+
+            let (attachment_name, attachment_mime, attachment_size) =
+                if !chat.attachment_bytes.is_empty() {
+                    if chat.attachment_bytes.len() > MAX_CHAT_ATTACHMENT_BYTES {
+                        warn!(
+                            "rejected oversized group attachment ({} bytes) from {peer_id}",
+                            chat.attachment_bytes.len()
+                        );
+                        return Err(CoreError::InvalidState(format!(
+                            "incoming group attachment exceeds {} MiB limit",
+                            MAX_CHAT_ATTACHMENT_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    let file_name = normalize_file_name(&chat.attachment_name);
+                    let mime_type = normalize_mime_type(&chat.attachment_mime);
+                    let size_bytes = chat.attachment_bytes.len() as u64;
+                    let attachment = ChatAttachmentRecord {
+                        message_id: message_id.clone(),
+                        file_name: file_name.clone(),
+                        mime_type: mime_type.clone(),
+                        size_bytes,
+                        voice_duration_ms,
+                        data: chat.attachment_bytes,
+                    };
+                    self.vault.insert_group_attachment(&attachment)?;
+                    (Some(file_name), Some(mime_type), Some(size_bytes))
+                } else if let Some(ft) = parse_incoming_file_offer(
+                    &chat,
+                    &message_id,
+                    &peer_id,
+                    Some(chat.group_id.clone()),
+                    sent_at_ms,
+                )? {
+                    self.vault.upsert_file_transfer(&ft)?;
+                    file_transfer_id = Some(ft.transfer_id);
+                    file_transfer_status = Some(ft.status.as_str().to_string());
+                    file_preview_jpeg = ft.preview_jpeg;
+                    (Some(ft.file_name), Some(ft.mime_type), Some(ft.total_bytes))
+                } else {
+                    (None, None, None)
+                };
+
+            let group_record = GroupMessageRecord {
+                message_id: message_id.clone(),
+                group_id: chat.group_id.clone(),
+                sender_peer_id: peer_id.clone(),
+                sender_alias: contact.alias.clone(),
+                outgoing: false,
+                text_utf8: chat.text_utf8,
+                sent_at_ms,
+                delivery_state: ChatDeliveryState::Delivered,
+                read_at_ms: None,
+                attachment_name,
+                attachment_mime,
+                attachment_size,
+                voice_duration_ms,
+                file_transfer_id,
+                file_transfer_status,
+                file_preview_jpeg,
+            };
+            let inserted = self.vault.insert_group_message(&group_record)?;
+            if inserted {
+                info!(
+                    "received E2EE group message {} in group {} from {}",
+                    group_record.message_id, group_record.group_id, peer_id
+                );
+                self.emit_sink().on_group_message_received(group_record);
+                if let Some(updated_group) = self.vault.get_group(&chat.group_id)? {
+                    self.emit_sink().on_group_updated(updated_group);
+                }
+            }
+
+            let receipt = ControlMessage {
+                message_id: Uuid::new_v4().to_string(),
+                payload: Some(Payload::ChatEnvelope(ChatEnvelope {
+                    thread_id: chat.group_id.clone(),
+                    text_utf8: String::new(),
+                    sent_at_ms: now_ms() as u64,
+                    is_delivery_receipt: true,
+                    ack_message_id: message_id,
+                    attachment_name: String::new(),
+                    attachment_mime: String::new(),
+                    attachment_bytes: Vec::new(),
+                    attachment_size: 0,
+                    group_id: chat.group_id,
+                    group_name: String::new(),
+                    group_member_peer_ids: Vec::new(),
+                    voice_duration_ms: 0,
+                    is_group_control: false,
+                    group_control_action: String::new(),
+                    file_transfer_id: String::new(),
+                    file_key: Vec::new(),
+                    file_nonce: Vec::new(),
+                    file_sha256: Vec::new(),
+                    file_chunk_size: 0,
+                    file_preview_jpeg: Vec::new(),
+                    sender_preferred_photo_quality: local_pref,
+                })),
+            };
+            if let Ok(receipt_env) = self.encrypt_control_message(&contact, &receipt) {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    send_wire_envelope(conn, &receipt_env),
+                )
+                .await;
+            }
+            return Ok(());
+        }
+
+        // Standard 1:1 E2EE message / attachment / voice note / chunked FileOffer
+        let mut file_transfer_id: Option<String> = None;
+        let mut file_transfer_status: Option<String> = None;
+        let mut file_preview_jpeg: Option<Vec<u8>> = None;
+
         let (attachment_name, attachment_mime, attachment_size) = if !chat.attachment_bytes.is_empty()
         {
             if chat.attachment_bytes.len() > MAX_CHAT_ATTACHMENT_BYTES {
@@ -1593,30 +2996,32 @@ impl ScytaleCore {
                     "rejected oversized chat attachment ({} bytes) from {peer_id}",
                     chat.attachment_bytes.len()
                 );
-                return Err(CoreError::InvalidState(
-                    "incoming chat attachment exceeds 8 MiB limit".into(),
-                ));
+                return Err(CoreError::InvalidState(format!(
+                    "incoming chat attachment exceeds {} MiB limit",
+                    MAX_CHAT_ATTACHMENT_BYTES / (1024 * 1024)
+                )));
             }
-            let file_name = if chat.attachment_name.trim().is_empty() {
-                "attachment.bin".to_string()
-            } else {
-                chat.attachment_name.trim().to_string()
-            };
-            let mime_type = if chat.attachment_mime.trim().is_empty() {
-                "application/octet-stream".to_string()
-            } else {
-                chat.attachment_mime.trim().to_string()
-            };
+            let file_name = normalize_file_name(&chat.attachment_name);
+            let mime_type = normalize_mime_type(&chat.attachment_mime);
             let size_bytes = chat.attachment_bytes.len() as u64;
             let attachment = ChatAttachmentRecord {
                 message_id: message_id.clone(),
                 file_name: file_name.clone(),
                 mime_type: mime_type.clone(),
                 size_bytes,
+                voice_duration_ms,
                 data: chat.attachment_bytes,
             };
             self.vault.insert_chat_attachment(&attachment)?;
             (Some(file_name), Some(mime_type), Some(size_bytes))
+        } else if let Some(ft) =
+            parse_incoming_file_offer(&chat, &message_id, &peer_id, None, sent_at_ms)?
+        {
+            self.vault.upsert_file_transfer(&ft)?;
+            file_transfer_id = Some(ft.transfer_id);
+            file_transfer_status = Some(ft.status.as_str().to_string());
+            file_preview_jpeg = ft.preview_jpeg;
+            (Some(ft.file_name), Some(ft.mime_type), Some(ft.total_bytes))
         } else {
             (None, None, None)
         };
@@ -1631,12 +3036,16 @@ impl ScytaleCore {
             attachment_name,
             attachment_mime,
             attachment_size,
+            voice_duration_ms,
+            file_transfer_id,
+            file_transfer_status,
+            file_preview_jpeg,
         };
         let inserted = self.vault.insert_chat_message(&record)?;
         if inserted {
             info!(
-                "received E2EE chat message {} from {} (attachment={:?})",
-                record.message_id, peer_id, record.attachment_name
+                "received E2EE chat message {} from {} (attachment={:?}, transfer={:?})",
+                record.message_id, peer_id, record.attachment_name, record.file_transfer_id
             );
             self.emit_sink().on_chat_message_received(record);
         }
@@ -1654,6 +3063,19 @@ impl ScytaleCore {
                 attachment_mime: String::new(),
                 attachment_bytes: Vec::new(),
                 attachment_size: 0,
+                group_id: String::new(),
+                group_name: String::new(),
+                group_member_peer_ids: Vec::new(),
+                voice_duration_ms: 0,
+                is_group_control: false,
+                group_control_action: String::new(),
+                file_transfer_id: String::new(),
+                file_key: Vec::new(),
+                file_nonce: Vec::new(),
+                file_sha256: Vec::new(),
+                file_chunk_size: 0,
+                file_preview_jpeg: Vec::new(),
+                sender_preferred_photo_quality: local_pref,
             })),
         };
         if let Ok(receipt_env) = self.encrypt_control_message(&contact, &receipt) {
@@ -2180,6 +3602,639 @@ impl ScytaleCore {
             }
         });
     }
+
+    // ---- Chunked E2EE File Transfer Engine (/scytale/file/1) ----
+
+    #[allow(clippy::too_many_arguments)]
+    async fn encrypt_file_to_blob(
+        &self,
+        transfer_id: String,
+        message_id: String,
+        peer_id: String,
+        group_id: Option<String>,
+        file_name: String,
+        mime_type: String,
+        source_path: &Path,
+        preview_jpeg: Option<Vec<u8>>,
+        created_at_ms: i64,
+    ) -> CoreResult<FileTransferRecord> {
+        let src = source_path.to_path_buf();
+        let blob_dir = self.vault.blob_dir().to_path_buf();
+        let dest = self.vault.blob_path(&transfer_id);
+        let tid_clone = transfer_id.clone();
+
+        let (total_bytes, total_chunks, file_key, file_nonce, file_sha256) =
+            tokio::task::spawn_blocking(move || -> CoreResult<_> {
+                std::fs::create_dir_all(&blob_dir)
+                    .map_err(|e| CoreError::InvalidState(format!("mkdir e2ee_blobs failed: {e}")))?;
+                let mut reader = std::fs::File::open(&src)
+                    .map_err(|e| CoreError::InvalidState(format!("open source file failed: {e}")))?;
+                let total_bytes = reader
+                    .metadata()
+                    .map_err(|e| CoreError::InvalidState(format!("stat source file failed: {e}")))?
+                    .len();
+                if total_bytes == 0 || total_bytes > MAX_CHUNKED_FILE_BYTES {
+                    return Err(CoreError::InvalidState(format!(
+                        "invalid file size for chunked transfer: {total_bytes}"
+                    )));
+                }
+                let chunk_size = DEFAULT_FILE_CHUNK_SIZE as u64;
+                let total_chunks = total_bytes.div_ceil(chunk_size) as u32;
+                let mat = FileEncryptionMaterial::generate();
+
+                let mut writer = std::fs::File::create(&dest).map_err(|e| {
+                    CoreError::InvalidState(format!("create encrypted blob failed: {e}"))
+                })?;
+                let mut hasher = Sha256::new();
+                let mut buf = vec![0u8; DEFAULT_FILE_CHUNK_SIZE];
+
+                for idx in 0..total_chunks {
+                    let expected_pt =
+                        expected_chunk_plaintext_len(total_bytes, DEFAULT_FILE_CHUNK_SIZE as u32, idx);
+                    reader
+                        .read_exact(&mut buf[..expected_pt])
+                        .map_err(|e| CoreError::InvalidState(format!("read chunk {idx} failed: {e}")))?;
+                    hasher.update(&buf[..expected_pt]);
+                    let ct = encrypt_file_chunk(
+                        &mat.file_key,
+                        &mat.base_nonce,
+                        &tid_clone,
+                        idx,
+                        total_chunks,
+                        total_bytes,
+                        &buf[..expected_pt],
+                    )?;
+                    writer.write_all(&ct).map_err(|e| {
+                        CoreError::InvalidState(format!("write encrypted chunk {idx} failed: {e}"))
+                    })?;
+                }
+                writer
+                    .sync_all()
+                    .map_err(|e| CoreError::InvalidState(format!("sync encrypted blob failed: {e}")))?;
+
+                let mut sha = [0u8; 32];
+                sha.copy_from_slice(&hasher.finalize());
+                Ok((total_bytes, total_chunks, mat.file_key, mat.base_nonce, sha))
+            })
+            .await
+            .map_err(|e| CoreError::InvalidState(format!("encrypt task failed: {e}")))??;
+
+        Ok(FileTransferRecord {
+            transfer_id,
+            message_id,
+            peer_id,
+            group_id,
+            outgoing: true,
+            file_name,
+            mime_type,
+            total_bytes,
+            chunk_size: DEFAULT_FILE_CHUNK_SIZE as u32,
+            total_chunks,
+            completed_chunks: total_chunks,
+            file_key,
+            file_nonce,
+            file_sha256,
+            preview_jpeg,
+            status: FileTransferStatus::Completed,
+            created_at_ms,
+        })
+    }
+
+    async fn handle_incoming_file_connection(self: &Arc<Self>, conn: Connection) {
+        let remote_ep = conn.remote_id();
+        let remote_ep_bytes = *remote_ep.as_bytes();
+        let Ok((mut send, mut recv)) =
+            tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+                .await
+                .unwrap_or(Err(iroh::endpoint::ConnectionError::TimedOut))
+        else {
+            return;
+        };
+
+        // Read pull request header: [SCFT(4)][ver(1)][tid_len(2)][tid][start_chunk(4)][mac(32)]
+        let mut hdr = [0u8; 7];
+        if recv.read_exact(&mut hdr).await.is_err() {
+            return;
+        }
+        if &hdr[0..4] != FILE_TRANSFER_MAGIC || hdr[4] != FILE_TRANSFER_VERSION {
+            let _ = send.write_all(&[0x01]).await;
+            let _ = send.finish();
+            return;
+        }
+        let tid_len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+        if tid_len == 0 || tid_len > 64 {
+            let _ = send.write_all(&[0x01]).await;
+            let _ = send.finish();
+            return;
+        }
+        let mut tid_bytes = vec![0u8; tid_len];
+        if recv.read_exact(&mut tid_bytes).await.is_err() {
+            return;
+        }
+        let Ok(transfer_id) = String::from_utf8(tid_bytes) else {
+            let _ = send.write_all(&[0x01]).await;
+            let _ = send.finish();
+            return;
+        };
+        let mut tail = [0u8; 36];
+        if recv.read_exact(&mut tail).await.is_err() {
+            return;
+        }
+        let start_chunk = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        let request_mac = &tail[4..36];
+
+        // Authorize requester by BOTH Signal-delivered file_key HMAC AND paired contact EndpointId.
+        let Ok(Some(ft)) = self.vault.get_file_transfer(&transfer_id) else {
+            let _ = send.write_all(&[0x02]).await;
+            let _ = send.finish();
+            return;
+        };
+        let Ok(Some(contact)) = self.vault.get_contact_by_endpoint(&remote_ep_bytes) else {
+            warn!("rejected /scytale/file/1 pull from unknown endpoint {remote_ep}");
+            let _ = send.write_all(&[0x03]).await;
+            let _ = send.finish();
+            return;
+        };
+        let peer_authorized = match &ft.group_id {
+            None => contact.peer_id == ft.peer_id,
+            Some(gid) => self
+                .vault
+                .get_group(gid)
+                .ok()
+                .flatten()
+                .is_some_and(|g| g.member_peer_ids.contains(&contact.peer_id)),
+        };
+        if !peer_authorized
+            || ft.status != FileTransferStatus::Completed
+            || start_chunk > ft.total_chunks
+            || !verify_file_pull_mac(&ft.file_key, &transfer_id, start_chunk, request_mac)
+        {
+            warn!(
+                "rejected unauthorized /scytale/file/1 pull for {} from {}",
+                transfer_id, contact.peer_id
+            );
+            let _ = send.write_all(&[0x03]).await;
+            let _ = send.finish();
+            return;
+        }
+
+        let blob_path = self.vault.blob_path(&ft.transfer_id);
+        let Ok(mut file) = std::fs::File::open(&blob_path) else {
+            let _ = send.write_all(&[0x02]).await;
+            let _ = send.finish();
+            return;
+        };
+
+        // Send OK header: [0x00][total_chunks(4)][total_bytes(8)][chunk_size(4)]
+        let mut resp = [0u8; 17];
+        resp[0] = 0x00;
+        resp[1..5].copy_from_slice(&ft.total_chunks.to_be_bytes());
+        resp[5..13].copy_from_slice(&ft.total_bytes.to_be_bytes());
+        resp[13..17].copy_from_slice(&ft.chunk_size.to_be_bytes());
+        if send.write_all(&resp).await.is_err() {
+            return;
+        }
+
+        let chunk_stride = ft.chunk_size as u64 + FILE_AUTH_TAG_LEN as u64;
+        if file
+            .seek(SeekFrom::Start((start_chunk as u64) * chunk_stride))
+            .is_err()
+        {
+            return;
+        }
+
+        info!(
+            "serving E2EE chunked file {} ({} bytes, chunks {}..{}) to {}",
+            ft.transfer_id, ft.total_bytes, start_chunk, ft.total_chunks, contact.peer_id
+        );
+
+        let mut ct_buf = vec![0u8; ft.chunk_size as usize + FILE_AUTH_TAG_LEN];
+        for idx in start_chunk..ft.total_chunks {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            let expected_pt = expected_chunk_plaintext_len(ft.total_bytes, ft.chunk_size, idx);
+            let ct_len = expected_pt + FILE_AUTH_TAG_LEN;
+            if file.read_exact(&mut ct_buf[..ct_len]).is_err() {
+                warn!("blob read error on chunk {idx} for {}", ft.transfer_id);
+                return;
+            }
+            let mut chunk_hdr = [0u8; 8];
+            chunk_hdr[0..4].copy_from_slice(&idx.to_be_bytes());
+            chunk_hdr[4..8].copy_from_slice(&(ct_len as u32).to_be_bytes());
+            if send.write_all(&chunk_hdr).await.is_err()
+                || send.write_all(&ct_buf[..ct_len]).await.is_err()
+            {
+                return;
+            }
+        }
+        let _ = send.finish();
+        // Allow QUIC graceful drain of final stream FIN before handler drops connection handle.
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+    }
+
+    async fn pull_file_transfer_inner(
+        self: &Arc<Self>,
+        contact: &ContactRecord,
+        ft: &FileTransferRecord,
+        blob_path: &Path,
+        start_chunk: u32,
+    ) -> CoreResult<()> {
+        self.wait_for_relay_if_configured(Duration::from_secs(3)).await;
+        let peer_addr = self.resolve_peer_addr(contact)?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(15),
+            dial_file_peer(&self.endpoint, peer_addr),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::Signaling(scytale_signaling::SignalingError::Iroh(
+                "file transfer peer dial timed out (sender may be offline)".into(),
+            ))
+        })??;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| CoreError::Signaling(scytale_signaling::SignalingError::Iroh(e.to_string())))?;
+
+        let tid_bytes = ft.transfer_id.as_bytes();
+        let mac = compute_file_pull_mac(&ft.file_key, &ft.transfer_id, start_chunk);
+        let mut req = Vec::with_capacity(7 + tid_bytes.len() + 36);
+        req.extend_from_slice(FILE_TRANSFER_MAGIC);
+        req.push(FILE_TRANSFER_VERSION);
+        req.extend_from_slice(&(tid_bytes.len() as u16).to_be_bytes());
+        req.extend_from_slice(tid_bytes);
+        req.extend_from_slice(&start_chunk.to_be_bytes());
+        req.extend_from_slice(&mac);
+        send.write_all(&req)
+            .await
+            .map_err(|e| CoreError::InvalidState(format!("file pull send failed: {e}")))?;
+        send.finish()
+            .map_err(|e| CoreError::InvalidState(format!("file pull finish failed: {e}")))?;
+
+        let mut status_buf = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(15), recv.read_exact(&mut status_buf))
+            .await
+            .map_err(|_| CoreError::InvalidState("file transfer response timed out".into()))?
+            .map_err(|e| CoreError::InvalidState(format!("file transfer status read failed: {e}")))?;
+
+        if status_buf[0] != 0x00 {
+            let reason = match status_buf[0] {
+                0x02 => "sender no longer has this encrypted file available",
+                0x03 => "file pull authorization rejected by sender",
+                _ => "sender rejected file transfer request",
+            };
+            return Err(CoreError::InvalidState(reason.into()));
+        }
+
+        let mut meta = [0u8; 16];
+        recv.read_exact(&mut meta)
+            .await
+            .map_err(|e| CoreError::InvalidState(format!("file transfer metadata read failed: {e}")))?;
+        let srv_chunks = u32::from_be_bytes([meta[0], meta[1], meta[2], meta[3]]);
+        let srv_bytes = u64::from_be_bytes([
+            meta[4], meta[5], meta[6], meta[7], meta[8], meta[9], meta[10], meta[11],
+        ]);
+        let srv_chunk_size = u32::from_be_bytes([meta[12], meta[13], meta[14], meta[15]]);
+        if srv_chunks != ft.total_chunks || srv_bytes != ft.total_bytes || srv_chunk_size != ft.chunk_size
+        {
+            return Err(CoreError::InvalidState(
+                "file transfer metadata mismatch against Signal-authenticated offer".into(),
+            ));
+        }
+
+        if let Some(parent) = blob_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::InvalidState(format!("mkdir e2ee_blobs failed: {e}")))?;
+        }
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(start_chunk == 0)
+            .open(blob_path)
+            .map_err(|e| CoreError::InvalidState(format!("open blob for write failed: {e}")))?;
+        let chunk_stride = ft.chunk_size as u64 + FILE_AUTH_TAG_LEN as u64;
+        out.seek(SeekFrom::Start((start_chunk as u64) * chunk_stride))
+            .map_err(|e| CoreError::InvalidState(format!("seek blob failed: {e}")))?;
+
+        let mut bytes_done = ((start_chunk as u64) * (ft.chunk_size as u64)).min(ft.total_bytes);
+        for expected_idx in start_chunk..ft.total_chunks {
+            if self.shutdown.is_cancelled() {
+                return Err(CoreError::InvalidState("engine shutting down".into()));
+            }
+            let mut chdr = [0u8; 8];
+            tokio::time::timeout(Duration::from_secs(30), recv.read_exact(&mut chdr))
+                .await
+                .map_err(|_| CoreError::InvalidState("chunk receive timed out".into()))?
+                .map_err(|e| CoreError::InvalidState(format!("chunk header read failed: {e}")))?;
+            let idx = u32::from_be_bytes([chdr[0], chdr[1], chdr[2], chdr[3]]);
+            let ct_len = u32::from_be_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as usize;
+            let expected_pt = expected_chunk_plaintext_len(ft.total_bytes, ft.chunk_size, expected_idx);
+            let expected_ct = expected_pt + FILE_AUTH_TAG_LEN;
+            if idx != expected_idx || ct_len != expected_ct {
+                return Err(CoreError::InvalidState(format!(
+                    "unexpected chunk index/length: got ({idx}, {ct_len}), expected ({expected_idx}, {expected_ct})"
+                )));
+            }
+            let mut ct_bytes = vec![0u8; ct_len];
+            tokio::time::timeout(Duration::from_secs(30), recv.read_exact(&mut ct_bytes))
+                .await
+                .map_err(|_| CoreError::InvalidState("chunk body receive timed out".into()))?
+                .map_err(|e| CoreError::InvalidState(format!("chunk body read failed: {e}")))?;
+
+            // Authenticate every chunk with AES-256-GCM + AAD BEFORE persisting to disk.
+            let _ = decrypt_file_chunk(
+                &ft.file_key,
+                &ft.file_nonce,
+                &ft.transfer_id,
+                expected_idx,
+                ft.total_chunks,
+                ft.total_bytes,
+                &ct_bytes,
+            )?;
+
+            out.write_all(&ct_bytes)
+                .map_err(|e| CoreError::InvalidState(format!("write chunk {expected_idx} failed: {e}")))?;
+            bytes_done = (bytes_done + expected_pt as u64).min(ft.total_bytes);
+            let completed = expected_idx + 1;
+            let _ = self.vault.update_file_transfer_progress(
+                &ft.transfer_id,
+                completed,
+                FileTransferStatus::Downloading,
+            );
+            self.emit_file_transfer_progress(ft, bytes_done, "downloading", None);
+        }
+
+        out.sync_all()
+            .map_err(|e| CoreError::InvalidState(format!("sync blob failed: {e}")))?;
+        drop(out);
+
+        // Verify whole-file plaintext SHA-256 across all chunks (covers fresh & resumed pulls).
+        let ft_clone = ft.clone();
+        let path_clone = blob_path.to_path_buf();
+        let sha_ok = tokio::task::spawn_blocking(move || verify_encrypted_blob_sha256(&ft_clone, &path_clone))
+            .await
+            .map_err(|e| CoreError::InvalidState(format!("sha256 verify join error: {e}")))??;
+
+        if !sha_ok {
+            let _ = std::fs::remove_file(blob_path);
+            let _ = self
+                .vault
+                .update_file_transfer_progress(&ft.transfer_id, 0, FileTransferStatus::Failed);
+            return Err(CoreError::InvalidState(
+                "file SHA-256 integrity verification failed; corrupt transfer discarded".into(),
+            ));
+        }
+
+        conn.close(0u32.into(), b"file-done");
+        Ok(())
+    }
+
+    fn decrypt_transfer_blob_to_path(&self, ft: &FileTransferRecord, dest_path: &Path) -> CoreResult<()> {
+        let blob_path = self.vault.blob_path(&ft.transfer_id);
+        let mut reader = std::fs::File::open(&blob_path)
+            .map_err(|e| CoreError::InvalidState(format!("encrypted blob missing: {e}")))?;
+        if let Some(parent) = dest_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut writer = std::fs::File::create(dest_path)
+            .map_err(|e| CoreError::InvalidState(format!("create export file failed: {e}")))?;
+        let mut hasher = Sha256::new();
+        let mut ct_buf = vec![0u8; ft.chunk_size as usize + FILE_AUTH_TAG_LEN];
+
+        for idx in 0..ft.total_chunks {
+            let expected_pt = expected_chunk_plaintext_len(ft.total_bytes, ft.chunk_size, idx);
+            let ct_len = expected_pt + FILE_AUTH_TAG_LEN;
+            reader
+                .read_exact(&mut ct_buf[..ct_len])
+                .map_err(|e| CoreError::InvalidState(format!("read encrypted chunk {idx}: {e}")))?;
+            let pt = decrypt_file_chunk(
+                &ft.file_key,
+                &ft.file_nonce,
+                &ft.transfer_id,
+                idx,
+                ft.total_chunks,
+                ft.total_bytes,
+                &ct_buf[..ct_len],
+            )?;
+            hasher.update(&pt);
+            writer
+                .write_all(&pt)
+                .map_err(|e| CoreError::InvalidState(format!("write decrypted chunk {idx}: {e}")))?;
+        }
+        writer
+            .sync_all()
+            .map_err(|e| CoreError::InvalidState(format!("sync exported file: {e}")))?;
+
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != ft.file_sha256 {
+            let _ = std::fs::remove_file(dest_path);
+            return Err(CoreError::InvalidState(
+                "decrypted file SHA-256 mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn load_chunked_attachment_in_memory(
+        &self,
+        message_id: &str,
+    ) -> CoreResult<Option<ChatAttachmentRecord>> {
+        let Some(ft) = self.vault.get_file_transfer_by_message(message_id)? else {
+            return Ok(None);
+        };
+        if ft.status != FileTransferStatus::Completed || ft.total_bytes > MAX_CHAT_ATTACHMENT_BYTES as u64
+        {
+            return Ok(None);
+        }
+        let blob_path = self.vault.blob_path(&ft.transfer_id);
+        let Ok(mut reader) = std::fs::File::open(&blob_path) else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(ft.total_bytes as usize);
+        let mut hasher = Sha256::new();
+        let mut ct_buf = vec![0u8; ft.chunk_size as usize + FILE_AUTH_TAG_LEN];
+        for idx in 0..ft.total_chunks {
+            let expected_pt = expected_chunk_plaintext_len(ft.total_bytes, ft.chunk_size, idx);
+            let ct_len = expected_pt + FILE_AUTH_TAG_LEN;
+            reader
+                .read_exact(&mut ct_buf[..ct_len])
+                .map_err(|e| CoreError::InvalidState(format!("read encrypted chunk {idx}: {e}")))?;
+            let pt = decrypt_file_chunk(
+                &ft.file_key,
+                &ft.file_nonce,
+                &ft.transfer_id,
+                idx,
+                ft.total_chunks,
+                ft.total_bytes,
+                &ct_buf[..ct_len],
+            )?;
+            hasher.update(&pt);
+            out.extend_from_slice(&pt);
+        }
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != ft.file_sha256 {
+            return Err(CoreError::InvalidState(
+                "encrypted attachment failed SHA-256 verification".into(),
+            ));
+        }
+        Ok(Some(ChatAttachmentRecord {
+            message_id: ft.message_id,
+            file_name: ft.file_name,
+            mime_type: ft.mime_type,
+            size_bytes: ft.total_bytes,
+            voice_duration_ms: None,
+            data: out,
+        }))
+    }
+
+    fn emit_file_transfer_progress(
+        &self,
+        ft: &FileTransferRecord,
+        bytes_done: u64,
+        status: &str,
+        error: Option<String>,
+    ) {
+        self.emit_sink()
+            .on_file_transfer_progress(FileTransferProgressEvent {
+                transfer_id: ft.transfer_id.clone(),
+                message_id: ft.message_id.clone(),
+                peer_id: ft.peer_id.clone(),
+                group_id: ft.group_id.clone(),
+                bytes_done,
+                total_bytes: ft.total_bytes,
+                status: status.to_string(),
+                error,
+            });
+    }
+}
+
+fn normalize_file_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_mime_type(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_preview_jpeg(preview: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    preview.filter(|p| !p.is_empty() && p.len() <= MAX_FILE_PREVIEW_JPEG_BYTES)
+}
+
+fn expected_chunk_plaintext_len(total_bytes: u64, chunk_size: u32, chunk_index: u32) -> usize {
+    let start = (chunk_index as u64) * (chunk_size as u64);
+    let remaining = total_bytes.saturating_sub(start);
+    remaining.min(chunk_size as u64) as usize
+}
+
+fn expected_encrypted_blob_len(total_bytes: u64, _chunk_size: u32, total_chunks: u32) -> u64 {
+    total_bytes + (total_chunks as u64) * (FILE_AUTH_TAG_LEN as u64)
+}
+
+fn verify_encrypted_blob_sha256(ft: &FileTransferRecord, blob_path: &Path) -> CoreResult<bool> {
+    let mut reader = std::fs::File::open(blob_path)
+        .map_err(|e| CoreError::InvalidState(format!("open blob for verify failed: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut ct_buf = vec![0u8; ft.chunk_size as usize + FILE_AUTH_TAG_LEN];
+    for idx in 0..ft.total_chunks {
+        let expected_pt = expected_chunk_plaintext_len(ft.total_bytes, ft.chunk_size, idx);
+        let ct_len = expected_pt + FILE_AUTH_TAG_LEN;
+        reader
+            .read_exact(&mut ct_buf[..ct_len])
+            .map_err(|e| CoreError::InvalidState(format!("verify read chunk {idx}: {e}")))?;
+        let pt = decrypt_file_chunk(
+            &ft.file_key,
+            &ft.file_nonce,
+            &ft.transfer_id,
+            idx,
+            ft.total_chunks,
+            ft.total_bytes,
+            &ct_buf[..ct_len],
+        )?;
+        hasher.update(&pt);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    Ok(actual == ft.file_sha256)
+}
+
+fn parse_incoming_file_offer(
+    chat: &ChatEnvelope,
+    message_id: &str,
+    peer_id: &str,
+    group_id: Option<String>,
+    sent_at_ms: i64,
+) -> CoreResult<Option<FileTransferRecord>> {
+    if chat.file_transfer_id.trim().is_empty() {
+        return Ok(None);
+    }
+    if chat.attachment_size == 0 || chat.attachment_size > MAX_CHUNKED_FILE_BYTES {
+        return Err(CoreError::InvalidState(format!(
+            "incoming file offer size {} exceeds {} MiB limit",
+            chat.attachment_size,
+            MAX_CHUNKED_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    if chat.file_key.len() != 32 || chat.file_nonce.len() != 12 || chat.file_sha256.len() != 32 {
+        return Err(CoreError::InvalidState(
+            "incoming file offer missing valid AES-256-GCM key material".into(),
+        ));
+    }
+    let chunk_size = if chat.file_chunk_size == 0 {
+        DEFAULT_FILE_CHUNK_SIZE as u32
+    } else {
+        chat.file_chunk_size
+    };
+    if !(4096..=1024 * 1024).contains(&chunk_size) {
+        return Err(CoreError::InvalidState(format!(
+            "incoming file offer has invalid chunk size: {chunk_size}"
+        )));
+    }
+    let total_chunks = chat.attachment_size.div_ceil(chunk_size as u64) as u32;
+    let mut file_key = [0u8; 32];
+    file_key.copy_from_slice(&chat.file_key);
+    let mut file_nonce = [0u8; 12];
+    file_nonce.copy_from_slice(&chat.file_nonce);
+    let mut file_sha256 = [0u8; 32];
+    file_sha256.copy_from_slice(&chat.file_sha256);
+    let preview = if chat.file_preview_jpeg.is_empty()
+        || chat.file_preview_jpeg.len() > MAX_FILE_PREVIEW_JPEG_BYTES
+    {
+        None
+    } else {
+        Some(chat.file_preview_jpeg.clone())
+    };
+
+    Ok(Some(FileTransferRecord {
+        transfer_id: chat.file_transfer_id.trim().to_string(),
+        message_id: message_id.to_string(),
+        peer_id: peer_id.to_string(),
+        group_id,
+        outgoing: false,
+        file_name: normalize_file_name(&chat.attachment_name),
+        mime_type: normalize_mime_type(&chat.attachment_mime),
+        total_bytes: chat.attachment_size,
+        chunk_size,
+        total_chunks,
+        completed_chunks: 0,
+        file_key,
+        file_nonce,
+        file_sha256,
+        preview_jpeg: preview,
+        status: FileTransferStatus::Offered,
+        created_at_ms: sent_at_ms,
+    }))
 }
 
 fn now_ms() -> i64 {
