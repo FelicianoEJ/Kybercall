@@ -34,8 +34,8 @@ To prevent relay or unknown-key-share substitution between the Iroh transport an
 ## 4. Wire Framing
 
 ### Iroh Control Stream (`ALPN: /scytale/ctrl/1`)
-- Big-endian `u32` length prefix (max 256 KiB) followed by serialized `WireEnvelope` Protobuf containing sender `IdentityKey`, `SignalCiphertextType` (`PreKey` | `Whisper`), and opaque `libsignal` ciphertext bytes.
-- Decrypted plaintext is a `ControlMessage` Protobuf (`CallOffer`, `CallAnswer`, `CallMediaKeyRotate`, `CallStateUpdate`, `CallHangup`, `PreKeyReplenish`, or reserved `ChatEnvelope`).
+- Big-endian `u32` length prefix (max 16 MiB, supporting encrypted photos and documents up to 8 MB) followed by serialized `WireEnvelope` Protobuf containing sender `IdentityKey`, `SignalCiphertextType` (`PreKey` | `Whisper`), and opaque `libsignal` ciphertext bytes.
+- Decrypted plaintext is a `ControlMessage` Protobuf (`CallOffer`, `CallAnswer`, `CallMediaKeyRotate`, `CallStateUpdate`, `CallHangup`, `PreKeyReplenish`, or `ChatEnvelope`).
 
 ### MoQ Media Broadcasts (`iroh-live`)
 - Broadcast path: `scytale/<call_id>/<sender_ep_prefix>`

@@ -110,8 +110,11 @@ fun SafetyNumberScreen(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onBackground,
         topBar = {
             TopAppBar(
+                colors = org.scytale.app.ui.theme.scytaleGlassTopBarColors(),
                 title = { Text("Verify Safety Number") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -132,14 +135,13 @@ fun SafetyNumberScreen(
         ) {
             val trust = info?.trustState ?: FfiTrustState.UNVERIFIED
             val (trustLabel, trustColor) = when (trust) {
-                FfiTrustState.VERIFIED -> "Verified with $peerAlias" to ScytaleEmerald
+                FfiTrustState.VERIFIED -> "Verified with $peerAlias" to MaterialTheme.colorScheme.primary
                 FfiTrustState.UNVERIFIED -> "Unverified — Compare in person or scan QR" to ScytaleAmber
                 FfiTrustState.IDENTITY_CHANGED -> "Identity Key Changed — Calls blocked!" to ScytaleCrimson
             }
 
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(14.dp),
+            org.scytale.app.ui.theme.ScytaleGlassCard(
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -216,9 +218,9 @@ fun SafetyNumberScreen(
                     info?.digits?.chunked(5).orEmpty()
                 }
                 if (groups.size == 12) {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    org.scytale.app.ui.theme.ScytaleGlassCard(
                         shape = RoundedCornerShape(16.dp),
+                        elevated = true,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -258,8 +260,7 @@ fun SafetyNumberScreen(
             }
 
             // Manual verified toggle for verbal/out-of-band digit verification
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            org.scytale.app.ui.theme.ScytaleGlassCard(
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {

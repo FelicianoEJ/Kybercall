@@ -7,15 +7,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,34 +34,47 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import org.scytale.app.ui.theme.ScytaleCyan
-import org.scytale.app.ui.theme.ScytaleEmerald
+import org.scytale.app.logging.ScytaleLogConfig
+import org.scytale.app.ui.theme.ScytaleGlassCard
+import org.scytale.app.ui.theme.ScytaleThemeConfig
+import org.scytale.app.ui.theme.scytaleGlassTopBarColors
 import uniffi.scytale_ffi.FfiLocalIdentity
 import uniffi.scytale_ffi.FfiNetworkProfile
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     localIdentity: FfiLocalIdentity?,
     activeProfile: FfiNetworkProfile?,
+    themeConfig: ScytaleThemeConfig,
     alwaysReachable: Boolean,
     strongBoxSupported: Boolean,
     rustVersion: String,
+    logConfig: ScytaleLogConfig,
+    logDiskSizeBytes: Long,
     onUpdateDisplayName: (String) -> Unit,
     onToggleAlwaysReachable: (Boolean) -> Unit,
+    onOpenAppearance: () -> Unit,
     onOpenNetworkConnections: () -> Unit,
+    onOpenDeveloperLogs: () -> Unit,
     onOpenLoopbackDiagnostic: () -> Unit,
     onBack: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     var nameInput by remember(localIdentity?.displayName) {
         mutableStateOf(localIdentity?.displayName.orEmpty())
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
+        contentColor = cs.onBackground,
         topBar = {
             TopAppBar(
+                colors = scytaleGlassTopBarColors(),
                 title = { Text("Settings") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -78,14 +92,40 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Identity Section
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            // Appearance, Glass UI & Wallpapers
+            ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Local Cryptographic Identity", style = MaterialTheme.typography.titleMedium, color = ScytaleEmerald)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary)
+                        Text("Appearance, Glass & Wallpapers", style = MaterialTheme.typography.titleMedium, color = cs.primary)
+                    }
+                    val themeSummary = if (themeConfig.isPitchBlackOled) {
+                        "OLED Pitch-Black · ${themeConfig.accentPreset.label} · Energy Saver"
+                    } else {
+                        "${themeConfig.surfaceMode.label} · ${themeConfig.accentPreset.label} · ${if (themeConfig.glassEnabled) "Glass UI On" else "Solid"} · ${themeConfig.backdropPreset.label}"
+                    }
+                    Text(
+                        text = themeSummary,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onOpenAppearance,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Palette, contentDescription = null)
+                        Text("  Customize Colors, Glass & Background")
+                    }
+                }
+            }
+
+            // Identity Section
+            ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Local Cryptographic Identity", style = MaterialTheme.typography.titleMedium, color = cs.primary)
                     OutlinedTextField(
                         value = nameInput,
                         onValueChange = { nameInput = it },
@@ -104,13 +144,13 @@ fun SettingsScreen(
                             text = "Peer ID: ${localIdentity.peerId}",
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = cs.onSurfaceVariant
                         )
                         Text(
                             text = "Iroh Endpoint ID: ${localIdentity.endpointIdHex}",
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = cs.onSurfaceVariant
                         )
                         Text(
                             text = "Signal Reg ID: ${localIdentity.registrationId} · Vault: ${
@@ -118,20 +158,16 @@ fun SettingsScreen(
                             }",
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelSmall,
-                            color = ScytaleCyan
+                            color = cs.secondary
                         )
                     }
                 }
             }
 
             // Reachability & Network Connections
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Reachability & Decentralized Transport", style = MaterialTheme.typography.titleMedium, color = ScytaleEmerald)
+                    Text("Reachability & Decentralized Transport", style = MaterialTheme.typography.titleMedium, color = cs.primary)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -142,7 +178,7 @@ fun SettingsScreen(
                             Text(
                                 text = "Maintains an ongoing foreground listener for background serverless calls.",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = cs.onSurfaceVariant
                             )
                         }
                         Switch(checked = alwaysReachable, onCheckedChange = onToggleAlwaysReachable)
@@ -154,6 +190,45 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.Hub, contentDescription = null)
                         Text("  Network Connections (${activeProfile?.name ?: "Default"})")
+                    }
+                }
+            }
+
+            // Developer & Diagnostics Section
+            ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.BugReport, contentDescription = null, tint = cs.secondary)
+                        Text("Developer", style = MaterialTheme.typography.titleMedium, color = cs.secondary)
+                    }
+                    val sizeSummary = when {
+                        logDiskSizeBytes >= 1024L * 1024L ->
+                            String.format(Locale.US, "%.1f MB", logDiskSizeBytes / (1024.0 * 1024.0))
+                        logDiskSizeBytes >= 1024L ->
+                            String.format(Locale.US, "%.1f KB", logDiskSizeBytes / 1024.0)
+                        else -> "$logDiskSizeBytes B"
+                    }
+                    val maxMb = (logConfig.maxSizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                    Text(
+                        text = if (logConfig.enabled) {
+                            "Logging active · Level ${logConfig.minLevel.name} · $sizeSummary / ${maxMb} MB"
+                        } else {
+                            "Logging disabled · $sizeSummary stored"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        color = cs.onSurfaceVariant
+                    )
+
+                    OutlinedButton(
+                        onClick = onOpenDeveloperLogs,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Terminal, contentDescription = null)
+                        Text("  Logs & Query Viewer")
                     }
 
                     OutlinedButton(
@@ -167,13 +242,9 @@ fun SettingsScreen(
             }
 
             // Licensing & Cryptography Attribution
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            ScytaleGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("About & License", style = MaterialTheme.typography.titleMedium, color = ScytaleEmerald)
+                    Text("About & License", style = MaterialTheme.typography.titleMedium, color = cs.primary)
                     Text(
                         text = "Scytale v$rustVersion · 64-bit Android (arm64-v8a / x86_64, 16 KB ELF aligned)",
                         style = MaterialTheme.typography.bodyMedium
@@ -181,7 +252,7 @@ fun SettingsScreen(
                     Text(
                         text = "Licensed under GNU AGPL-3.0-only. Cryptography powered by signalapp/libsignal (PQXDH + Double Ratchet + SPQR) and RFC 9605 SFrame over moq-lite-07 / Iroh QUIC.",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = cs.onSurfaceVariant
                     )
                 }
             }

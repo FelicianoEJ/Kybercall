@@ -13,10 +13,15 @@ pub const CONTROL_ALPN: &[u8] = b"/scytale/ctrl/1";
 
 pub use contact_card::{ParsedContactCard, export_contact_card_uri, parse_contact_card_uri};
 pub use error::{SignalingError, SignalingResult};
+#[cfg(target_os = "android")]
+pub use network::install_android_jni_context;
 pub use network::{
-    EndpointProbeResult, MAX_WIRE_FRAME_BYTES, build_iroh_endpoint, dial_control_peer,
-    endpoint_id_from_bytes, hot_reload_iroh_relays, install_rustls_ring_provider,
-    probe_endpoint_url, recv_wire_envelope, relay_mode_from_policy, send_wire_envelope,
+    EndpointProbeResult, MAX_WIRE_FRAME_BYTES, RelayConnectionStatus, build_iroh_endpoint,
+    build_relay_config, build_ws_client_request, default_relay_urls, dial_control_peer,
+    endpoint_id_from_bytes, hot_reload_iroh_relays, hot_reload_network_profile,
+    install_rustls_ring_provider, mint_iroh_services_relay_token, probe_endpoint_url,
+    probe_endpoint_url_with_options, recv_wire_envelope, relay_mode_from_policy,
+    send_wire_envelope, snapshot_relay_statuses,
 };
 pub use nostr::{
     CustomWsRelayProvider, EphemeralNostrEvent, NOSTR_EPHEMERAL_SIGNAL_KIND, NostrRelayProvider,
@@ -166,5 +171,114 @@ mod tests {
 
         let bad = probe_endpoint_url("not-a-url", None, Duration::from_millis(500)).await;
         assert!(!bad.reachable);
+    }
+
+    #[test]
+    fn iroh_services_api_key_mints_scoped_relay_token_and_builds_configs() {
+        let project_key = iroh::SecretKey::from_bytes(&[0x77; 32]);
+        let cloud_id = iroh::SecretKey::from_bytes(&[0x88; 32]).public();
+        let api_secret = iroh_services::ApiSecret::new(project_key, cloud_id);
+        let secret_str = api_secret.to_string();
+        assert!(secret_str.starts_with("services"));
+
+        let local_ep_id = iroh::SecretKey::from_bytes(&[0x99; 32]).public();
+        let relay = scytale_storage::RelayServer {
+            url: "https://us-east1.shared.iroh.link".into(),
+            name: "n0 Shared".into(),
+            enabled: true,
+            auth_mode: scytale_storage::RelayAuthMode::IrohServicesApiKey,
+            auth_secret: Some(secret_str),
+            quic_port: Some(0),
+        };
+        let cfg = build_relay_config(&relay, local_ep_id).expect("build cfg");
+        let minted = cfg.auth_token.expect("minted token present");
+        assert!(!minted.is_empty());
+        assert!(minted.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        assert!(cfg.quic.is_none());
+
+        // Bearer token strips leading "Bearer " prefix cleanly and supports custom QAD port
+        let bearer_relay = scytale_storage::RelayServer {
+            url: "https://relay.example.org".into(),
+            name: "Self Hosted".into(),
+            enabled: true,
+            auth_mode: scytale_storage::RelayAuthMode::BearerToken,
+            auth_secret: Some("Bearer raw-secret-123".into()),
+            quic_port: Some(8842),
+        };
+        let bearer_cfg = build_relay_config(&bearer_relay, local_ep_id).expect("bearer cfg");
+        assert_eq!(bearer_cfg.auth_token.as_deref(), Some("raw-secret-123"));
+        assert_eq!(bearer_cfg.quic.as_ref().map(|q| q.port), Some(8842));
+
+        // Invalid services key produces a clear error
+        assert!(mint_iroh_services_relay_token("not-a-ticket", local_ep_id).is_err());
+    }
+
+    #[test]
+    fn websocket_request_attaches_custom_headers() {
+        let headers = vec![
+            scytale_storage::HttpHeaderEntry {
+                name: "Authorization".into(),
+                value: "Bearer ws-secret".into(),
+            },
+            scytale_storage::HttpHeaderEntry {
+                name: "X-Custom-Tenant".into(),
+                value: "alpha".into(),
+            },
+        ];
+        let req = build_ws_client_request("wss://signal.example.org/ws", &headers)
+            .expect("build ws req");
+        assert_eq!(
+            req.headers().get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer ws-secret")
+        );
+        assert_eq!(
+            req.headers().get("x-custom-tenant").and_then(|v| v.to_str().ok()),
+            Some("alpha")
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_server_endpoint_stays_offline_and_supports_live_relay_hot_reload() {
+        let mut zero = NetworkProfile::zero_server_lan_default();
+        zero.discovery.enable_mdns = false;
+
+        let ep = build_iroh_endpoint([0x55; 32], &zero, vec![])
+            .await
+            .expect("bind zero-server endpoint");
+
+        // Zero relays configured => stays completely offline with zero relay connections
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), ep.online())
+                .await
+                .is_err()
+        );
+        assert!(snapshot_relay_statuses(&ep).is_empty());
+
+        // Switching policy to a custom relay hot-inserts it into the live RelayTransport
+        let mut with_relay = zero.clone();
+        with_relay.id = "custom-hot-reload".into();
+        with_relay.name = "Custom Relay".into();
+        with_relay.iroh_relay_policy = scytale_storage::IrohRelayPolicy::CustomOnly {
+            relays: vec![scytale_storage::RelayServer {
+                url: "https://127.0.0.1:1".into(),
+                name: "Local Test".into(),
+                enabled: true,
+                auth_mode: scytale_storage::RelayAuthMode::None,
+                auth_secret: None,
+                quic_port: Some(0),
+            }],
+        };
+
+        let mode = relay_mode_from_policy(&zero.iroh_relay_policy, ep.id()).expect("mode");
+        assert!(matches!(mode, iroh::RelayMode::Custom(_)));
+
+        hot_reload_network_profile(&ep, [0x55; 32], &zero, &with_relay)
+            .await
+            .expect("hot reload custom relay");
+        hot_reload_network_profile(&ep, [0x55; 32], &with_relay, &zero)
+            .await
+            .expect("hot reload back to zero-server");
+
+        ep.close().await;
     }
 }

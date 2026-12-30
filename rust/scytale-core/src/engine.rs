@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::{FutureExt, StreamExt};
 use iroh::endpoint::Connection;
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, RelayUrl, Watcher};
 use libsignal_protocol::{
     CiphertextMessage, CiphertextMessageType, IdentityKey, PreKeySignalMessage,
     SignalMessage, SignalProtocolError, message_decrypt, message_encrypt, process_prekey_bundle,
@@ -20,19 +22,21 @@ use scytale_crypto::{
 };
 use scytale_media::{EncryptedMoqSession, MOQ_MEDIA_ALPN};
 use scytale_signaling::proto::{
-    CallAnswer, CallHangup, CallMediaKeyRotate, CallOffer, CallStateUpdate, CiphertextKind,
-    ControlMessage, HangupReason, WireEnvelope, control_message::Payload,
+    CallAnswer, CallHangup, CallMediaKeyRotate, CallOffer, CallStateUpdate, ChatEnvelope,
+    CiphertextKind, ControlMessage, HangupReason, WireEnvelope, control_message::Payload,
 };
 use scytale_signaling::{
-    CONTROL_ALPN, EndpointProbeResult, build_iroh_endpoint, build_signaling_providers,
-    dial_control_peer, endpoint_id_from_bytes, export_contact_card_uri, hot_reload_iroh_relays,
-    parse_contact_card_uri, probe_endpoint_url, recv_wire_envelope, send_wire_envelope,
+    CONTROL_ALPN, EndpointProbeResult, RelayConnectionStatus, build_iroh_endpoint,
+    build_signaling_providers, default_relay_urls, dial_control_peer, endpoint_id_from_bytes,
+    export_contact_card_uri, hot_reload_network_profile, parse_contact_card_uri,
+    probe_endpoint_url, probe_endpoint_url_with_options, recv_wire_envelope, send_wire_envelope,
+    snapshot_relay_statuses,
 };
 use scytale_storage::{
-    CallLogRecord, ContactRecord, IrohRelayPolicy, LocalDeviceRecord, NetworkProfile, ScytaleVault,
-    SignalingBackendKind, TrustState,
+    CallLogRecord, ChatAttachmentRecord, ChatDeliveryState, ChatMessageRecord, ChatThreadSummary,
+    ContactRecord, HttpHeaderEntry, IrohRelayPolicy, LocalDeviceRecord, NetworkProfile,
+    RelayAuthMode, ScytaleVault, SignalingBackendKind, TrustState,
 };
-use futures_util::FutureExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -43,17 +47,23 @@ use crate::events::{
     CallNetworkMetrics, CallPhase, CoreEventSink, IncomingCallOffer, NoopEventSink,
 };
 
+/// Maximum Signal-encrypted attachment size per chat message (8 MiB).
+pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+
 /// Cross-platform Scytale core engine owning the encrypted SQLCipher vault,
 /// `libsignal` sessions, live Iroh QUIC endpoint, runtime-reconfigurable network profiles,
-/// hardened Call FSM, and SFrame-encrypted `moq-lite-07` media sessions.
+/// hardened Call FSM, E2EE P2P chat, and SFrame-encrypted `moq-lite-07` media sessions.
 pub struct ScytaleCore {
     vault: ScytaleVault,
     endpoint: Endpoint,
+    iroh_secret_key: [u8; 32],
     active_profile: RwLock<NetworkProfile>,
     active_call: Mutex<Option<ActiveCallContext>>,
     /// Dedicated lock-free termination slot mirroring the active call's `AtomicBool`
     /// so `hangup_call_immediate` NEVER contends on async locks or FSM queues.
     active_terminated: RwLock<Option<Arc<AtomicBool>>>,
+    /// Reusable live `/scytale/ctrl/1` connections for instant E2EE chat delivery & receipts.
+    peer_chat_conns: RwLock<HashMap<String, Connection>>,
     /// Optional peer address overrides (for LAN direct IP or loopback tests).
     peer_addr_hints: RwLock<HashMap<String, EndpointAddr>>,
     /// Serializes Signal ratchet mutations cleanly across concurrent streams.
@@ -113,12 +123,22 @@ impl ScytaleCore {
         )
         .await?;
 
+        info!(
+            "ScytaleCore initialized endpoint={} profile={} mdns={} public_dns={}",
+            endpoint.id(),
+            profile.name,
+            profile.discovery.enable_mdns,
+            profile.discovery.enable_public_dns_lookup
+        );
+
         let core = Arc::new(Self {
             vault,
             endpoint,
+            iroh_secret_key: local.iroh_secret_key,
             active_profile: RwLock::new(profile),
             active_call: Mutex::new(None),
             active_terminated: RwLock::new(None),
+            peer_chat_conns: RwLock::new(HashMap::new()),
             peer_addr_hints: RwLock::new(HashMap::new()),
             signal_lock: Mutex::new(()),
             sink: RwLock::new(Arc::new(NoopEventSink)),
@@ -126,10 +146,42 @@ impl ScytaleCore {
         });
 
         core.spawn_accept_loop();
+        core.spawn_relay_status_watcher();
         Ok(core)
     }
 
+    fn spawn_relay_status_watcher(self: &Arc<Self>) {
+        let endpoint = self.endpoint.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            let mut stream = endpoint.home_relay_status().stream();
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    maybe_statuses = stream.next() => {
+                        let Some(statuses) = maybe_statuses else { break };
+                        for st in statuses {
+                            if let Some(reason) = st.auth_denied_reason() {
+                                warn!(
+                                    "iroh relay {} authentication denied: {reason}",
+                                    st.url()
+                                );
+                            } else if st.is_protocol_incompatible() {
+                                warn!("iroh relay {} protocol incompatible", st.url());
+                            } else if st.is_connected() {
+                                info!("iroh home relay connected: {}", st.url());
+                            } else if let Some(err) = st.last_error() {
+                                warn!("iroh relay {} error: {err:#}", st.url());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     pub fn set_event_sink(&self, sink: Arc<dyn CoreEventSink>) {
+        crate::logging::set_global_log_sink(sink.clone());
         *self.sink.write().expect("sink rwlock") = sink;
     }
 
@@ -178,25 +230,31 @@ impl ScytaleCore {
         self.active_profile.read().expect("profile rwlock").clone()
     }
 
+    /// Returns the live connection and authentication status of every active Iroh home relay.
+    pub fn list_relay_statuses(&self) -> Vec<RelayConnectionStatus> {
+        snapshot_relay_statuses(&self.endpoint)
+    }
+
     /// Saves a user-configured `NetworkProfile` into SQLCipher and hot-reloads Iroh relays
-    /// immediately if `make_active` is true — zero restart, zero build-time server lock-in.
+    /// (including auth keys/tokens) and discovery services immediately if `make_active` is true.
     pub async fn save_and_apply_network_profile(
         &self,
         profile: NetworkProfile,
         make_active: bool,
     ) -> CoreResult<()> {
         profile.validate()?;
-        self.vault
-            .save_network_profile(&profile, make_active, now_ms())?;
         if make_active {
             let prev = self.get_active_network_profile();
-            hot_reload_iroh_relays(
-                &self.endpoint,
-                &prev.iroh_relay_policy,
-                &profile.iroh_relay_policy,
-            )
-            .await?;
+            // Validate & apply live (including Iroh Services API key parsing) BEFORE persisting
+            // so malformed API keys report immediately instead of saving broken state.
+            hot_reload_network_profile(&self.endpoint, self.iroh_secret_key, &prev, &profile)
+                .await?;
+            self.vault
+                .save_network_profile(&profile, true, now_ms())?;
             *self.active_profile.write().expect("profile rwlock") = profile;
+        } else {
+            self.vault
+                .save_network_profile(&profile, false, now_ms())?;
         }
         Ok(())
     }
@@ -204,12 +262,7 @@ impl ScytaleCore {
     pub async fn activate_network_profile(&self, profile_id: &str) -> CoreResult<NetworkProfile> {
         let prev = self.get_active_network_profile();
         let next = self.vault.set_active_network_profile(profile_id)?;
-        hot_reload_iroh_relays(
-            &self.endpoint,
-            &prev.iroh_relay_policy,
-            &next.iroh_relay_policy,
-        )
-        .await?;
+        hot_reload_network_profile(&self.endpoint, self.iroh_secret_key, &prev, &next).await?;
         *self.active_profile.write().expect("profile rwlock") = next.clone();
         Ok(next)
     }
@@ -226,13 +279,21 @@ impl ScytaleCore {
     }
 
     pub fn export_network_profile_uri(&self, profile_id: &str) -> CoreResult<String> {
+        self.export_network_profile_uri_with_options(profile_id, true)
+    }
+
+    pub fn export_network_profile_uri_with_options(
+        &self,
+        profile_id: &str,
+        include_secrets: bool,
+    ) -> CoreResult<String> {
         let profiles = self.vault.list_network_profiles()?;
         let found = profiles
             .into_iter()
             .find(|(p, _)| p.id == profile_id)
             .map(|(p, _)| p)
             .ok_or_else(|| CoreError::InvalidState(format!("profile '{profile_id}' not found")))?;
-        Ok(found.to_share_uri()?)
+        Ok(found.to_share_uri_with_options(include_secrets)?)
     }
 
     pub async fn probe_endpoint(
@@ -241,6 +302,26 @@ impl ScytaleCore {
         kind: Option<SignalingBackendKind>,
     ) -> EndpointProbeResult {
         probe_endpoint_url(url, kind, Duration::from_secs(5)).await
+    }
+
+    pub async fn probe_endpoint_with_options(
+        &self,
+        url: &str,
+        kind: Option<SignalingBackendKind>,
+        auth_mode: Option<RelayAuthMode>,
+        auth_secret: Option<&str>,
+        custom_headers: &[HttpHeaderEntry],
+    ) -> EndpointProbeResult {
+        probe_endpoint_url_with_options(
+            url,
+            kind,
+            auth_mode,
+            auth_secret,
+            custom_headers,
+            Some(self.endpoint.id()),
+            Duration::from_secs(5),
+        )
+        .await
     }
 
     pub async fn notify_network_changed(&self) {
@@ -464,10 +545,62 @@ impl ScytaleCore {
         // Best-effort serverless wake-up ring over any user-configured Nostr / WS signaling relays
         self.publish_serverless_ring(&contact, &envelope);
 
+        // Wait briefly for our home relay if relays are configured and still connecting
+        self.wait_for_relay_if_configured(Duration::from_secs(3)).await;
+
         // Dial peer directly over Iroh `/scytale/ctrl/1`
         let peer_addr = self.resolve_peer_addr(&contact)?;
-        let conn = dial_control_peer(&self.endpoint, peer_addr).await?;
-        send_wire_envelope(&conn, &envelope).await?;
+        let profile = self.get_active_network_profile();
+        let peer_relays: Vec<String> = peer_addr.relay_urls().map(ToString::to_string).collect();
+        let peer_ips: Vec<String> = peer_addr.ip_addrs().map(ToString::to_string).collect();
+        info!(
+            "call {} dialing peer={} ep={} via relays={:?} direct_ips={:?} local_relays=[{}] public_dns={}",
+            call_id,
+            &contact.peer_id[..contact.peer_id.len().min(12)],
+            peer_addr.id.fmt_short(),
+            peer_relays,
+            peer_ips,
+            self.format_local_relay_summary(),
+            profile.discovery.enable_public_dns_lookup,
+        );
+
+        let conn = match tokio::time::timeout(
+            Duration::from_secs(20),
+            dial_control_peer(&self.endpoint, peer_addr),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                warn!(
+                    "call {} QUIC dial failed to peer={} (local_relays=[{}]): {e}",
+                    call_id,
+                    &contact.peer_id[..contact.peer_id.len().min(12)],
+                    self.format_local_relay_summary()
+                );
+                self.hangup_call_immediate(&call_id);
+                return Err(CoreError::Signaling(e));
+            }
+            Err(_) => {
+                warn!(
+                    "call {} QUIC dial timed out after 20s to peer={} (local_relays=[{}])",
+                    call_id,
+                    &contact.peer_id[..contact.peer_id.len().min(12)],
+                    self.format_local_relay_summary()
+                );
+                self.hangup_call_immediate(&call_id);
+                return Err(CoreError::Signaling(
+                    scytale_signaling::SignalingError::Iroh(
+                        "call peer dial timed out (check both devices share an active relay or have Public DNS enabled)".into(),
+                    ),
+                ));
+            }
+        };
+        if let Err(e) = send_wire_envelope(&conn, &envelope).await {
+            warn!("call {} failed sending CallOffer envelope: {e}", call_id);
+            self.hangup_call_immediate(&call_id);
+            return Err(CoreError::Signaling(e));
+        }
 
         {
             let mut active = self.active_call.lock().expect("active call mutex");
@@ -608,7 +741,7 @@ impl ScytaleCore {
             ctx.force_terminate_local();
             ctx.phase = CallPhase::Idle;
             let duration_secs = ctx.started_at.elapsed().as_secs();
-            let _ = self.vault.record_call_log(&CallLogRecord {
+            let log_record = CallLogRecord {
                 call_id: ctx.call_id.clone(),
                 peer_id: ctx.peer_id.clone(),
                 outgoing: ctx.outgoing,
@@ -616,15 +749,20 @@ impl ScytaleCore {
                 started_at_ms: ctx.started_at_ms,
                 duration_secs,
                 outcome: "ended".into(),
-            });
-            self.emit_sink()
-                .on_call_state_changed(ctx.snapshot(Some("Local hangup".into())));
+            };
+            let snapshot = ctx.snapshot(Some("Local hangup".into()));
+            let conn = ctx.control_conn.take();
+            let media_drop = ctx.media_session.take();
+            let peer_id = ctx.peer_id;
+            let cid = ctx.call_id;
 
-            if let Some(conn) = ctx.control_conn.take() {
-                let core_clone = Arc::clone(self);
-                let peer_id = ctx.peer_id;
-                let cid = ctx.call_id;
-                tokio::spawn(async move {
+            self.emit_sink().on_call_state_changed(snapshot);
+
+            let core_clone = Arc::clone(self);
+            tokio::spawn(async move {
+                drop(media_drop);
+                let _ = core_clone.vault.record_call_log(&log_record);
+                if let Some(conn) = conn {
                     let _ = tokio::time::timeout(Duration::from_secs(3), async {
                         if let Ok(Some(contact)) = core_clone.vault.get_contact(&peer_id) {
                             let msg = ControlMessage {
@@ -644,8 +782,8 @@ impl ScytaleCore {
                         conn.close(0u32.into(), b"hangup");
                     })
                     .await;
-                });
-            }
+                }
+            });
         }
     }
 
@@ -657,26 +795,86 @@ impl ScytaleCore {
             .is_some_and(|f| f.load(Ordering::Acquire))
     }
 
-    pub fn set_audio_muted(&self, muted: bool) {
-        let mut active = self.active_call.lock().expect("active call mutex");
-        if let Some(ctx) = active.as_mut() {
-            ctx.audio_muted = muted;
-            if let Some(media) = &ctx.media_session {
-                media.set_audio_muted(muted);
+    pub fn set_audio_muted(self: &Arc<Self>, muted: bool) {
+        let state_info = {
+            let mut active = self.active_call.lock().expect("active call mutex");
+            active.as_mut().map(|ctx| {
+                ctx.audio_muted = muted;
+                if let Some(media) = &ctx.media_session {
+                    media.set_audio_muted(muted);
+                }
+                (
+                    ctx.snapshot(None),
+                    ctx.call_id.clone(),
+                    ctx.peer_id.clone(),
+                    ctx.audio_muted,
+                    ctx.video_enabled,
+                    ctx.control_conn.clone(),
+                )
+            })
+        };
+        if let Some((snap, call_id, peer_id, audio_muted, video_enabled, maybe_conn)) = state_info {
+            self.emit_sink().on_call_state_changed(snap);
+            if let Some(conn) = maybe_conn {
+                self.send_state_update_async(call_id, peer_id, audio_muted, video_enabled, conn);
             }
-            self.emit_sink().on_call_state_changed(ctx.snapshot(None));
         }
     }
 
-    pub fn set_video_enabled(&self, enabled: bool) {
-        let mut active = self.active_call.lock().expect("active call mutex");
-        if let Some(ctx) = active.as_mut() {
-            ctx.video_enabled = enabled;
-            if let Some(media) = &ctx.media_session {
-                media.set_video_enabled(enabled);
+    pub fn set_video_enabled(self: &Arc<Self>, enabled: bool) {
+        let state_info = {
+            let mut active = self.active_call.lock().expect("active call mutex");
+            active.as_mut().map(|ctx| {
+                ctx.video_enabled = enabled;
+                if let Some(media) = &ctx.media_session {
+                    media.set_video_enabled(enabled);
+                }
+                (
+                    ctx.snapshot(None),
+                    ctx.call_id.clone(),
+                    ctx.peer_id.clone(),
+                    ctx.audio_muted,
+                    ctx.video_enabled,
+                    ctx.control_conn.clone(),
+                )
+            })
+        };
+        if let Some((snap, call_id, peer_id, audio_muted, video_enabled, maybe_conn)) = state_info {
+            self.emit_sink().on_call_state_changed(snap);
+            if let Some(conn) = maybe_conn {
+                self.send_state_update_async(call_id, peer_id, audio_muted, video_enabled, conn);
             }
-            self.emit_sink().on_call_state_changed(ctx.snapshot(None));
         }
+    }
+
+    fn send_state_update_async(
+        self: &Arc<Self>,
+        call_id: String,
+        peer_id: String,
+        audio_muted: bool,
+        video_enabled: bool,
+        conn: Connection,
+    ) {
+        let core_clone = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Ok(Some(contact)) = core_clone.vault.get_contact(&peer_id) {
+                let msg = ControlMessage {
+                    message_id: Uuid::new_v4().to_string(),
+                    payload: Some(Payload::StateUpdate(CallStateUpdate {
+                        call_id,
+                        audio_muted,
+                        video_enabled,
+                    })),
+                };
+                if let Ok(env) = core_clone.encrypt_control_message(&contact, &msg) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        send_wire_envelope(&conn, &env),
+                    )
+                    .await;
+                }
+            }
+        });
     }
 
     /// Encrypts and transmits one encoded Opus audio frame over the active MoQ media session.
@@ -776,6 +974,352 @@ impl ScytaleCore {
         })
     }
 
+    // ---- End-to-End Encrypted P2P Messaging (Signal PQXDH + Double Ratchet) ----
+
+    /// Encrypts and sends a 1:1 text message over `libsignal` PQXDH/Double Ratchet.
+    /// Persists immediately in SQLCipher, reuses an active call or pooled control connection
+    /// (or dials the peer directly over Iroh QUIC), and publishes to optional user-configured
+    /// Nostr/WebSocket relays if present.
+    pub async fn send_chat_message(
+        self: &Arc<Self>,
+        peer_id: &str,
+        text_utf8: &str,
+    ) -> CoreResult<ChatMessageRecord> {
+        let trimmed = text_utf8.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidState("message text cannot be empty".into()));
+        }
+        let contact = self
+            .vault
+            .get_contact(peer_id)?
+            .ok_or_else(|| CoreError::ContactNotFound(peer_id.to_string()))?;
+
+        let msg_id = Uuid::new_v4().to_string();
+        let sent_at_ms = now_ms();
+        let mut record = ChatMessageRecord {
+            message_id: msg_id.clone(),
+            peer_id: contact.peer_id.clone(),
+            outgoing: true,
+            text_utf8: trimmed.to_string(),
+            sent_at_ms,
+            delivery_state: ChatDeliveryState::Sending,
+            read_at_ms: Some(sent_at_ms),
+            attachment_name: None,
+            attachment_mime: None,
+            attachment_size: None,
+        };
+        self.vault.insert_chat_message(&record)?;
+
+        let final_state = self.transmit_chat_record(&contact, &record).await;
+        record.delivery_state = final_state;
+        Ok(record)
+    }
+
+    /// Encrypts and sends a 1:1 photo or document attachment (with optional text caption)
+    /// over `libsignal` PQXDH/Double Ratchet and stores the encrypted payload in SQLCipher.
+    pub async fn send_chat_attachment(
+        self: &Arc<Self>,
+        peer_id: &str,
+        caption_utf8: &str,
+        file_name: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+    ) -> CoreResult<ChatMessageRecord> {
+        if data.is_empty() {
+            return Err(CoreError::InvalidState("attachment payload cannot be empty".into()));
+        }
+        if data.len() > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "attachment exceeds {} MiB limit ({} bytes)",
+                MAX_CHAT_ATTACHMENT_BYTES / (1024 * 1024),
+                data.len()
+            )));
+        }
+        let contact = self
+            .vault
+            .get_contact(peer_id)?
+            .ok_or_else(|| CoreError::ContactNotFound(peer_id.to_string()))?;
+
+        let clean_name = file_name.trim();
+        let final_name = if clean_name.is_empty() {
+            "attachment.bin".to_string()
+        } else {
+            clean_name.to_string()
+        };
+        let clean_mime = mime_type.trim();
+        let final_mime = if clean_mime.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            clean_mime.to_string()
+        };
+        let size_bytes = data.len() as u64;
+        let msg_id = Uuid::new_v4().to_string();
+        let sent_at_ms = now_ms();
+
+        let attachment = ChatAttachmentRecord {
+            message_id: msg_id.clone(),
+            file_name: final_name.clone(),
+            mime_type: final_mime.clone(),
+            size_bytes,
+            data,
+        };
+        let mut record = ChatMessageRecord {
+            message_id: msg_id.clone(),
+            peer_id: contact.peer_id.clone(),
+            outgoing: true,
+            text_utf8: caption_utf8.trim().to_string(),
+            sent_at_ms,
+            delivery_state: ChatDeliveryState::Sending,
+            read_at_ms: Some(sent_at_ms),
+            attachment_name: Some(final_name),
+            attachment_mime: Some(final_mime),
+            attachment_size: Some(size_bytes),
+        };
+        self.vault.insert_chat_attachment(&attachment)?;
+        self.vault.insert_chat_message(&record)?;
+
+        let final_state = self.transmit_chat_record(&contact, &record).await;
+        record.delivery_state = final_state;
+        Ok(record)
+    }
+
+    /// Loads a stored E2EE chat attachment payload from SQLCipher by `message_id`.
+    pub fn get_chat_attachment(&self, message_id: &str) -> CoreResult<Option<ChatAttachmentRecord>> {
+        Ok(self.vault.get_chat_attachment(message_id)?)
+    }
+
+    /// Retries sending a previously failed outgoing encrypted chat message.
+    pub async fn retry_chat_message(
+        self: &Arc<Self>,
+        message_id: &str,
+    ) -> CoreResult<ChatMessageRecord> {
+        let mut record = self
+            .vault
+            .get_chat_message(message_id)?
+            .ok_or_else(|| CoreError::InvalidState(format!("chat message {message_id} not found")))?;
+        if !record.outgoing {
+            return Err(CoreError::InvalidState("cannot retry incoming message".into()));
+        }
+        let contact = self
+            .vault
+            .get_contact(&record.peer_id)?
+            .ok_or_else(|| CoreError::ContactNotFound(record.peer_id.clone()))?;
+
+        let _ = self
+            .vault
+            .update_chat_delivery_state(&record.message_id, ChatDeliveryState::Sending);
+        let final_state = self.transmit_chat_record(&contact, &record).await;
+        record.delivery_state = final_state;
+        Ok(record)
+    }
+
+    pub fn list_chat_messages(
+        &self,
+        peer_id: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<ChatMessageRecord>> {
+        Ok(self.vault.list_chat_messages(peer_id, limit)?)
+    }
+
+    pub fn list_chat_summaries(&self) -> CoreResult<Vec<ChatThreadSummary>> {
+        Ok(self.vault.list_chat_summaries()?)
+    }
+
+    pub fn mark_chat_read(&self, peer_id: &str) -> CoreResult<()> {
+        self.vault.mark_chat_read(peer_id, now_ms())?;
+        Ok(())
+    }
+
+    async fn transmit_chat_record(
+        self: &Arc<Self>,
+        contact: &ContactRecord,
+        record: &ChatMessageRecord,
+    ) -> ChatDeliveryState {
+        let stored_attachment = self
+            .vault
+            .get_chat_attachment(&record.message_id)
+            .ok()
+            .flatten();
+        let has_attachment = stored_attachment.is_some();
+        let (attachment_name, attachment_mime, attachment_bytes, attachment_size) =
+            match stored_attachment {
+                Some(att) => (att.file_name, att.mime_type, att.data, att.size_bytes),
+                None => (String::new(), String::new(), Vec::new(), 0),
+            };
+        let payload_bytes_len = attachment_bytes.len();
+        let ctrl_msg = ControlMessage {
+            message_id: record.message_id.clone(),
+            payload: Some(Payload::ChatEnvelope(ChatEnvelope {
+                thread_id: contact.peer_id.clone(),
+                text_utf8: record.text_utf8.clone(),
+                sent_at_ms: record.sent_at_ms.max(0) as u64,
+                is_delivery_receipt: false,
+                ack_message_id: String::new(),
+                attachment_name,
+                attachment_mime,
+                attachment_bytes,
+                attachment_size,
+            })),
+        };
+        let env = match self.encrypt_control_message(contact, &ctrl_msg) {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("chat encrypt failed for {}: {e}", contact.peer_id);
+                let _ = self
+                    .vault
+                    .update_chat_delivery_state(&record.message_id, ChatDeliveryState::Failed);
+                self.emit_sink().on_chat_delivery_updated(
+                    contact.peer_id.clone(),
+                    record.message_id.clone(),
+                    ChatDeliveryState::Failed,
+                );
+                return ChatDeliveryState::Failed;
+            }
+        };
+
+        // Best-effort publish to any user-configured serverless signaling relays for small payloads
+        // (large encrypted photos/docs travel over direct/Iroh QUIC streams instead of Nostr relays).
+        let relay_eligible = payload_bytes_len <= 48 * 1024;
+        let has_relays =
+            relay_eligible && !self.get_active_network_profile().signaling_endpoints.is_empty();
+        if has_relays {
+            self.publish_serverless_ring(contact, &env);
+        }
+
+        let quic_timeout = if has_attachment {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(6)
+        };
+        let delivered_over_quic = match self.get_or_dial_peer_control_conn(contact).await {
+            Ok(conn) => {
+                match tokio::time::timeout(quic_timeout, send_wire_envelope(&conn, &env)).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(e)) => {
+                        warn!(
+                            "chat QUIC send failed to {} ({e}); retrying fresh dial",
+                            contact.peer_id
+                        );
+                        self.evict_chat_conn(&contact.peer_id, conn.stable_id());
+                        if let Ok(fresh) = self.dial_and_cache_chat_conn(contact).await {
+                            tokio::time::timeout(quic_timeout, send_wire_envelope(&fresh, &env))
+                                .await
+                                .is_ok_and(|r| r.is_ok())
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => {
+                        warn!("chat QUIC send timed out to {}", contact.peer_id);
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("chat QUIC dial failed to {}: {e}", contact.peer_id);
+                false
+            }
+        };
+
+        let next_state = if delivered_over_quic || has_relays {
+            info!(
+                "chat message {} sent to {} (quic={}, relay={}, attachment_bytes={})",
+                record.message_id, contact.peer_id, delivered_over_quic, has_relays, payload_bytes_len
+            );
+            ChatDeliveryState::Sent
+        } else {
+            ChatDeliveryState::Failed
+        };
+
+        // Don't downgrade if a fast delivery receipt already marked it Delivered!
+        let current = self
+            .vault
+            .get_chat_message(&record.message_id)
+            .ok()
+            .flatten()
+            .map(|m| m.delivery_state);
+        if current == Some(ChatDeliveryState::Delivered) {
+            ChatDeliveryState::Delivered
+        } else {
+            let _ = self
+                .vault
+                .update_chat_delivery_state(&record.message_id, next_state);
+            self.emit_sink().on_chat_delivery_updated(
+                contact.peer_id.clone(),
+                record.message_id.clone(),
+                next_state,
+            );
+            next_state
+        }
+    }
+
+    async fn get_or_dial_peer_control_conn(
+        self: &Arc<Self>,
+        contact: &ContactRecord,
+    ) -> CoreResult<Connection> {
+        // 1. Reuse active call's control connection if currently calling this peer
+        if let Ok(active) = self.active_call.lock()
+            && let Some(ctx) = active.as_ref()
+            && ctx.peer_id == contact.peer_id
+            && let Some(conn) = &ctx.control_conn
+            && conn.close_reason().is_none()
+        {
+            return Ok(conn.clone());
+        }
+
+        // 2. Reuse pooled live chat connection if still open
+        if let Ok(guard) = self.peer_chat_conns.read()
+            && let Some(conn) = guard.get(&contact.peer_id)
+            && conn.close_reason().is_none()
+        {
+            return Ok(conn.clone());
+        }
+
+        // 3. Dial fresh QUIC control connection & start reader for receipts/replies
+        self.dial_and_cache_chat_conn(contact).await
+    }
+
+    async fn dial_and_cache_chat_conn(
+        self: &Arc<Self>,
+        contact: &ContactRecord,
+    ) -> CoreResult<Connection> {
+        self.wait_for_relay_if_configured(Duration::from_secs(3)).await;
+        let peer_addr = self.resolve_peer_addr(contact)?;
+        let peer_relays: Vec<String> = peer_addr.relay_urls().map(ToString::to_string).collect();
+        let conn = tokio::time::timeout(
+            Duration::from_secs(15),
+            dial_control_peer(&self.endpoint, peer_addr),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::Signaling(scytale_signaling::SignalingError::Iroh(format!(
+                "chat peer dial timed out after 15s (dialed_relays={:?}, local_relays=[{}])",
+                peer_relays,
+                self.format_local_relay_summary()
+            )))
+        })??;
+
+        if let Ok(mut guard) = self.peer_chat_conns.write() {
+            guard.insert(contact.peer_id.clone(), conn.clone());
+        }
+
+        let core_clone = Arc::clone(self);
+        let conn_reader = conn.clone();
+        tokio::spawn(async move {
+            core_clone.drive_control_connection(conn_reader).await;
+        });
+
+        Ok(conn)
+    }
+
+    fn evict_chat_conn(&self, peer_id: &str, stable_id: usize) {
+        if let Ok(mut guard) = self.peer_chat_conns.write()
+            && guard.get(peer_id).is_some_and(|c| c.stable_id() == stable_id)
+        {
+            guard.remove(peer_id);
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         if let Ok(guard) = self.active_terminated.read()
@@ -787,6 +1331,9 @@ impl ScytaleCore {
             && let Some(ctx) = active.take()
         {
             ctx.force_terminate_local();
+        }
+        if let Ok(mut conns) = self.peer_chat_conns.write() {
+            conns.clear();
         }
         self.endpoint.close().await;
     }
@@ -810,14 +1357,24 @@ impl ScytaleCore {
                     let conn = match incoming.await {
                         Ok(c) => c,
                         Err(e) => {
-                            debug!("incoming iroh handshake failed: {e}");
+                            warn!("incoming iroh handshake failed: {e}");
                             return;
                         }
                     };
                     let alpn = conn.alpn();
                     if alpn == CONTROL_ALPN {
+                        info!(
+                            "accepted control conn id={} from {}",
+                            conn.stable_id(),
+                            conn.remote_id()
+                        );
                         core_conn.drive_control_connection(conn).await;
                     } else if alpn == MOQ_MEDIA_ALPN {
+                        info!(
+                            "accepted MoQ media conn id={} from {}",
+                            conn.stable_id(),
+                            conn.remote_id()
+                        );
                         core_conn.handle_incoming_moq_connection(conn).await;
                     } else {
                         debug!("closing unknown ALPN connection");
@@ -831,13 +1388,15 @@ impl ScytaleCore {
     async fn drive_control_connection(self: &Arc<Self>, conn: Connection) {
         let remote_ep = conn.remote_id();
         let remote_ep_bytes = *remote_ep.as_bytes();
+        let conn_id = conn.stable_id();
         loop {
             let env = tokio::select! {
                 _ = self.shutdown.cancelled() => break,
                 res = recv_wire_envelope(&conn) => match res {
                     Ok(env) => env,
                     Err(e) => {
-                        debug!("control stream closed from {remote_ep}: {e}");
+                        let reason = conn.close_reason().map(|r| format!("{r:?}")).unwrap_or_else(|| "none".into());
+                        warn!("control conn id={conn_id} from {remote_ep} closed: {e} (quic_close={reason})");
                         break;
                     }
                 }
@@ -848,20 +1407,35 @@ impl ScytaleCore {
             }
         }
 
-        // If the remote control connection closed while a call with this peer is still active,
-        // terminate local media immediately so hardware never lingers on peer disconnect.
+        // Clean up any pooled chat reference pointing at this closed connection
+        if let Ok(mut guard) = self.peer_chat_conns.write() {
+            guard.retain(|_, c| c.stable_id() != conn_id);
+        }
+
+        // Only terminate an active call if THIS EXACT control connection (`stable_id`) owned it!
+        // Closing a separate chat or stale connection must never tear down an active call.
         let orphaned = {
             let mut active = self.active_call.lock().expect("active call mutex");
-            if active
-                .as_ref()
-                .is_some_and(|c| c.peer_endpoint_id == remote_ep_bytes)
-            {
+            if active.as_ref().is_some_and(|c| {
+                c.peer_endpoint_id == remote_ep_bytes
+                    && c.control_conn
+                        .as_ref()
+                        .is_some_and(|cc| cc.stable_id() == conn_id)
+            }) {
                 active.take()
             } else {
                 None
             }
         };
         if let Some(mut ctx) = orphaned {
+            let reason = conn
+                .close_reason()
+                .map(|r| format!("{r:?}"))
+                .unwrap_or_else(|| "connection closed".into());
+            warn!(
+                "active call {} orphaned by control conn id={conn_id} close ({reason})",
+                ctx.call_id
+            );
             ctx.force_terminate_local();
             ctx.phase = CallPhase::Idle;
             self.emit_sink()
@@ -882,13 +1456,16 @@ impl ScytaleCore {
 
         match payload {
             Payload::CallOffer(offer) => {
+                info!("received Signal CallOffer call_id={} video={}", offer.call_id, offer.with_video);
                 self.handle_incoming_offer(conn.clone(), remote_ep_bytes, &env.sender_identity_key, offer)
                     .await?;
             }
             Payload::CallAnswer(answer) => {
+                info!("received Signal CallAnswer call_id={} accepted={}", answer.call_id, answer.accepted);
                 self.handle_incoming_answer(remote_ep_bytes, answer).await?;
             }
             Payload::MediaKeyRotate(rot) => {
+                info!("received SFrame MediaKeyRotate call_id={} kid={}", rot.call_id, rot.new_key_id);
                 let new_secret = CallMediaSecret::from_slice(&rot.new_sframe_tx_key)?;
                 let media = {
                     let mut active = self.active_call.lock().expect("active call mutex");
@@ -911,16 +1488,27 @@ impl ScytaleCore {
                 audio_muted,
                 video_enabled,
             }) => {
-                let mut active = self.active_call.lock().expect("active call mutex");
-                if let Some(ctx) = active.as_mut()
-                    && ctx.call_id == call_id
-                {
-                    ctx.remote_audio_muted = audio_muted;
-                    ctx.remote_video_enabled = video_enabled;
-                    self.emit_sink().on_call_state_changed(ctx.snapshot(None));
+                debug!(
+                    "received StateUpdate call_id={call_id} remote_muted={audio_muted} remote_video={video_enabled}"
+                );
+                let snap = {
+                    let mut active = self.active_call.lock().expect("active call mutex");
+                    if let Some(ctx) = active.as_mut()
+                        && ctx.call_id == call_id
+                    {
+                        ctx.remote_audio_muted = audio_muted;
+                        ctx.remote_video_enabled = video_enabled;
+                        Some(ctx.snapshot(None))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap {
+                    self.emit_sink().on_call_state_changed(snap);
                 }
             }
             Payload::CallHangup(hangup) => {
+                info!("received Signal CallHangup call_id={}", hangup.call_id);
                 let detached = {
                     let mut active = self.active_call.lock().expect("active call mutex");
                     if active.as_ref().is_some_and(|c| c.call_id == hangup.call_id) {
@@ -936,9 +1524,144 @@ impl ScytaleCore {
                         .on_call_state_changed(ctx.snapshot(Some("Remote hangup".into())));
                 }
             }
-            Payload::PrekeyReplenish(_) | Payload::ChatEnvelope(_) => {
-                debug!("received non-call control payload (reserved/replenish)");
+            Payload::ChatEnvelope(chat) => {
+                self.handle_incoming_chat(
+                    conn,
+                    remote_ep_bytes,
+                    &env.sender_identity_key,
+                    msg.message_id,
+                    chat,
+                )
+                .await?;
             }
+            Payload::PrekeyReplenish(_) => {
+                debug!("received prekey replenish control payload");
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_incoming_chat(
+        self: &Arc<Self>,
+        conn: &Connection,
+        remote_ep_bytes: [u8; 32],
+        sender_identity_bytes: &[u8],
+        message_id: String,
+        chat: ChatEnvelope,
+    ) -> CoreResult<()> {
+        let sender_key = IdentityKey::decode(sender_identity_bytes)?;
+        let peer_id = peer_id_from_identity_key(&sender_key);
+        let contact = self
+            .vault
+            .get_contact(&peer_id)?
+            .ok_or_else(|| CoreError::ContactNotFound(peer_id.clone()))?;
+
+        if contact.iroh_endpoint_id != remote_ep_bytes {
+            warn!("rejected chat envelope with mismatched Iroh endpoint from {peer_id}");
+            return Err(CoreError::ChannelBindingFailed(message_id));
+        }
+
+        // Cache this live peer connection so replies & receipts are instant.
+        if let Ok(mut guard) = self.peer_chat_conns.write() {
+            guard.insert(peer_id.clone(), conn.clone());
+        }
+
+        if chat.is_delivery_receipt {
+            let ack_id = chat.ack_message_id;
+            if !ack_id.is_empty() {
+                let _ = self
+                    .vault
+                    .update_chat_delivery_state(&ack_id, ChatDeliveryState::Delivered);
+                self.emit_sink().on_chat_delivery_updated(
+                    peer_id,
+                    ack_id,
+                    ChatDeliveryState::Delivered,
+                );
+            }
+            return Ok(());
+        }
+
+        let sent_at_ms = if chat.sent_at_ms > 0 {
+            chat.sent_at_ms as i64
+        } else {
+            now_ms()
+        };
+        let (attachment_name, attachment_mime, attachment_size) = if !chat.attachment_bytes.is_empty()
+        {
+            if chat.attachment_bytes.len() > MAX_CHAT_ATTACHMENT_BYTES {
+                warn!(
+                    "rejected oversized chat attachment ({} bytes) from {peer_id}",
+                    chat.attachment_bytes.len()
+                );
+                return Err(CoreError::InvalidState(
+                    "incoming chat attachment exceeds 8 MiB limit".into(),
+                ));
+            }
+            let file_name = if chat.attachment_name.trim().is_empty() {
+                "attachment.bin".to_string()
+            } else {
+                chat.attachment_name.trim().to_string()
+            };
+            let mime_type = if chat.attachment_mime.trim().is_empty() {
+                "application/octet-stream".to_string()
+            } else {
+                chat.attachment_mime.trim().to_string()
+            };
+            let size_bytes = chat.attachment_bytes.len() as u64;
+            let attachment = ChatAttachmentRecord {
+                message_id: message_id.clone(),
+                file_name: file_name.clone(),
+                mime_type: mime_type.clone(),
+                size_bytes,
+                data: chat.attachment_bytes,
+            };
+            self.vault.insert_chat_attachment(&attachment)?;
+            (Some(file_name), Some(mime_type), Some(size_bytes))
+        } else {
+            (None, None, None)
+        };
+        let record = ChatMessageRecord {
+            message_id: message_id.clone(),
+            peer_id: peer_id.clone(),
+            outgoing: false,
+            text_utf8: chat.text_utf8,
+            sent_at_ms,
+            delivery_state: ChatDeliveryState::Delivered,
+            read_at_ms: None,
+            attachment_name,
+            attachment_mime,
+            attachment_size,
+        };
+        let inserted = self.vault.insert_chat_message(&record)?;
+        if inserted {
+            info!(
+                "received E2EE chat message {} from {} (attachment={:?})",
+                record.message_id, peer_id, record.attachment_name
+            );
+            self.emit_sink().on_chat_message_received(record);
+        }
+
+        // Send best-effort encrypted delivery receipt back over the live control connection
+        let receipt = ControlMessage {
+            message_id: Uuid::new_v4().to_string(),
+            payload: Some(Payload::ChatEnvelope(ChatEnvelope {
+                thread_id: peer_id,
+                text_utf8: String::new(),
+                sent_at_ms: now_ms() as u64,
+                is_delivery_receipt: true,
+                ack_message_id: message_id,
+                attachment_name: String::new(),
+                attachment_mime: String::new(),
+                attachment_bytes: Vec::new(),
+                attachment_size: 0,
+            })),
+        };
+        if let Ok(receipt_env) = self.encrypt_control_message(&contact, &receipt) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                send_wire_envelope(conn, &receipt_env),
+            )
+            .await;
         }
         Ok(())
     }
@@ -1326,6 +2049,58 @@ impl ScytaleCore {
             .map_err(|e| CoreError::Signaling(scytale_signaling::SignalingError::Protobuf(e.to_string())))
     }
 
+    async fn wait_for_relay_if_configured(&self, max_wait: Duration) {
+        let profile = self.get_active_network_profile();
+        let expects_relay = match &profile.iroh_relay_policy {
+            IrohRelayPolicy::Disabled => false,
+            IrohRelayPolicy::CustomOnly { relays } => relays.iter().any(|r| r.enabled),
+            IrohRelayPolicy::DefaultPlusCustom { .. } => true,
+        };
+        if !expects_relay {
+            return;
+        }
+        if self.endpoint.addr().relay_urls().next().is_some() {
+            return;
+        }
+        info!(
+            "waiting up to {}ms for home relay before dialing (profile='{}')",
+            max_wait.as_millis(),
+            profile.name
+        );
+        if tokio::time::timeout(max_wait, self.endpoint.online())
+            .await
+            .is_err()
+        {
+            warn!(
+                "home relay not yet connected after {}ms (local_relays=[{}])",
+                max_wait.as_millis(),
+                self.format_local_relay_summary()
+            );
+        }
+    }
+
+    fn format_local_relay_summary(&self) -> String {
+        let statuses = snapshot_relay_statuses(&self.endpoint);
+        if statuses.is_empty() {
+            return "none".to_string();
+        }
+        statuses
+            .into_iter()
+            .map(|s| {
+                if s.connected {
+                    format!("{}=connected", s.url)
+                } else if let Some(denied) = s.auth_denied_reason {
+                    format!("{}=auth_denied({denied})", s.url)
+                } else if let Some(err) = s.last_error {
+                    format!("{}=err({err})", s.url)
+                } else {
+                    format!("{}=connecting", s.url)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn resolve_peer_addr(&self, contact: &ContactRecord) -> CoreResult<EndpointAddr> {
         if let Some(hint) = self
             .peer_addr_hints
@@ -1336,7 +2111,49 @@ impl ScytaleCore {
             return Ok(hint.clone());
         }
         let ep_id = endpoint_id_from_bytes(&contact.iroh_endpoint_id)?;
-        Ok(EndpointAddr::from(ep_id))
+        let mut addr = EndpointAddr::from(ep_id);
+
+        // 1. Attach any HTTP(S) Iroh relay hints embedded in the contact's pairing card
+        for raw_hint in &contact.relay_hints {
+            let trimmed = raw_hint.trim();
+            if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+                && let Ok(relay_url) = RelayUrl::from_str(trimmed)
+            {
+                addr = addr.with_relay_url(relay_url);
+            }
+        }
+
+        // 2. Attach our active profile's enabled custom relays (and default n0 relays when
+        //    DefaultPlusCustom is selected) so peers sharing relays can dial each other even
+        //    when Public DNS/Pkarr lookup is disabled
+        let profile = self.get_active_network_profile();
+        match &profile.iroh_relay_policy {
+            IrohRelayPolicy::CustomOnly { relays } => {
+                for relay in relays.iter().filter(|r| r.enabled) {
+                    if let Ok(relay_url) = RelayUrl::from_str(relay.url.trim()) {
+                        addr = addr.with_relay_url(relay_url);
+                    }
+                }
+            }
+            IrohRelayPolicy::DefaultPlusCustom { relays } => {
+                for relay in relays.iter().filter(|r| r.enabled) {
+                    if let Ok(relay_url) = RelayUrl::from_str(relay.url.trim()) {
+                        addr = addr.with_relay_url(relay_url);
+                    }
+                }
+                for default_url in default_relay_urls() {
+                    addr = addr.with_relay_url(default_url);
+                }
+            }
+            IrohRelayPolicy::Disabled => {}
+        }
+
+        // 3. Also attach our currently connected home relay URL(s) as fallback rendezvous
+        for home_relay in self.endpoint.addr().relay_urls() {
+            addr = addr.with_relay_url(home_relay.clone());
+        }
+
+        Ok(addr)
     }
 
     fn publish_serverless_ring(&self, contact: &ContactRecord, envelope: &WireEnvelope) {

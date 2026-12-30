@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::error::{SignalingError, SignalingResult};
-use crate::network::{EndpointProbeResult, install_rustls_ring_provider, probe_endpoint_url};
+use crate::network::{EndpointProbeResult, install_rustls_ring_provider};
 use crate::proto::WireEnvelope;
 
 /// Ephemeral Nostr event kind carrying opaque Signal ciphertexts with zero persistent social graph.
@@ -162,10 +162,14 @@ impl SignalingProvider for NostrRelayProvider {
         install_rustls_ring_provider();
         let event = EphemeralNostrEvent::wrap_envelope(blinded_tag, envelope)?;
         let msg = serde_json::json!(["EVENT", event]).to_string();
+        let req = crate::network::build_ws_client_request(
+            &self.endpoint.url,
+            &self.endpoint.custom_headers,
+        )?;
 
         let (mut ws, _) = tokio::time::timeout(
             Duration::from_secs(6),
-            tokio_tungstenite::connect_async(&self.endpoint.url),
+            tokio_tungstenite::connect_async(req),
         )
         .await
         .map_err(|_| SignalingError::Relay(format!("connect timeout to {}", self.endpoint.url)))?
@@ -182,7 +186,16 @@ impl SignalingProvider for NostrRelayProvider {
     }
 
     async fn health_check(&self, timeout: Duration) -> EndpointProbeResult {
-        probe_endpoint_url(&self.endpoint.url, Some(SignalingBackendKind::NostrRelay), timeout).await
+        crate::network::probe_endpoint_url_with_options(
+            &self.endpoint.url,
+            Some(SignalingBackendKind::NostrRelay),
+            None,
+            None,
+            &self.endpoint.custom_headers,
+            None,
+            timeout,
+        )
+        .await
     }
 }
 
@@ -223,10 +236,14 @@ impl SignalingProvider for CustomWsRelayProvider {
             "data": STANDARD.encode(envelope.encode_to_vec()),
         })
         .to_string();
+        let req = crate::network::build_ws_client_request(
+            &self.endpoint.url,
+            &self.endpoint.custom_headers,
+        )?;
 
         let (mut ws, _) = tokio::time::timeout(
             Duration::from_secs(6),
-            tokio_tungstenite::connect_async(&self.endpoint.url),
+            tokio_tungstenite::connect_async(req),
         )
         .await
         .map_err(|_| SignalingError::Relay(format!("connect timeout to {}", self.endpoint.url)))?
@@ -240,9 +257,13 @@ impl SignalingProvider for CustomWsRelayProvider {
     }
 
     async fn health_check(&self, timeout: Duration) -> EndpointProbeResult {
-        probe_endpoint_url(
+        crate::network::probe_endpoint_url_with_options(
             &self.endpoint.url,
             Some(SignalingBackendKind::CustomWebSocketRelay),
+            None,
+            None,
+            &self.endpoint.custom_headers,
+            None,
             timeout,
         )
         .await

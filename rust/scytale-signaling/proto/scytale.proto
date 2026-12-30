@@ -100,11 +100,17 @@ message PreKeyReplenish {
   repeated OneTimePreKeyProto one_time_prekeys = 5;
 }
 
-// Reserved Phase 2 async/in-call text & attachment chat container.
+// End-to-end encrypted Signal Protocol text, photo, document & delivery receipt container.
 message ChatEnvelope {
   string thread_id = 1;
   string text_utf8 = 2;
   uint64 sent_at_ms = 3;
+  bool is_delivery_receipt = 4;
+  string ack_message_id = 5;
+  string attachment_name = 6;
+  string attachment_mime = 7;
+  bytes attachment_bytes = 8;
+  uint64 attachment_size = 9;
 }
 
 // Serverless out-of-band pairing card (QR / scytale://pair?v=1&d=...).

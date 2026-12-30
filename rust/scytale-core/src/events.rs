@@ -1,5 +1,26 @@
 use scytale_media::{DecryptedMediaFrame, MediaStatsSnapshot};
-use scytale_storage::TrustState;
+use scytale_storage::{ChatDeliveryState, ChatMessageRecord, TrustState};
+
+/// Configurable Rust diagnostic log severity level.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LogLevel {
+    Off = 0,
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Trace = 5,
+}
+
+/// Structured Rust log entry emitted to the host developer log store.
+#[derive(Clone, Debug)]
+pub struct LogRecord {
+    pub timestamp_ms: i64,
+    pub level: LogLevel,
+    pub target: String,
+    pub message: String,
+}
 
 /// Strict 1:1 call finite-state machine states.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -55,6 +76,15 @@ pub trait CoreEventSink: Send + Sync {
     fn on_identity_key_changed(&self, peer_id: String, new_safety_number_formatted: String);
     fn on_decrypted_media_frame(&self, call_id: String, frame: DecryptedMediaFrame);
     fn on_network_metrics(&self, metrics: CallNetworkMetrics);
+    fn on_chat_message_received(&self, _message: ChatMessageRecord) {}
+    fn on_chat_delivery_updated(
+        &self,
+        _peer_id: String,
+        _message_id: String,
+        _state: ChatDeliveryState,
+    ) {
+    }
+    fn on_log_record(&self, _record: LogRecord) {}
 }
 
 /// Default no-op sink when no UI listener is attached yet.

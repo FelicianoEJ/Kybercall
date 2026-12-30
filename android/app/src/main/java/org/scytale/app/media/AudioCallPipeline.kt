@@ -36,6 +36,8 @@ class AudioCallPipeline(
 
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
+    private val recordLock = Any()
+    private val trackLock = Any()
 
     @Volatile
     private var audioRecord: AudioRecord? = null
@@ -73,7 +75,10 @@ class AudioCallPipeline(
                 return false
             }
 
-            attachHardwareVoiceEffects(recorder.audioSessionId)
+            synchronized(recordLock) {
+                attachHardwareVoiceEffects(recorder.audioSessionId)
+                audioRecord = recorder
+            }
 
             val minPlayBuf = AudioTrack.getMinBufferSize(
                 SAMPLE_RATE_HZ,
@@ -100,29 +105,40 @@ class AudioCallPipeline(
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
 
-            audioRecord = recorder
-            audioTrack = track
+            synchronized(trackLock) {
+                audioTrack = track
+                track.play()
+            }
             recorder.startRecording()
-            track.play()
 
-            captureThread = thread(start = true, name = "scytale-audio-tx") {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                val pcmBuf = ByteArray(PCM_BYTES_PER_FRAME)
-                val framed = ByteArray(PCM_BYTES_PER_FRAME + 1)
-                framed[0] = CODEC_TAG_WB_PCM16
+            captureThread = thread(start = true, isDaemon = true, name = "scytale-audio-tx") {
+                try {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                    val pcmBuf = ByteArray(PCM_BYTES_PER_FRAME)
+                    val framed = ByteArray(PCM_BYTES_PER_FRAME + 1)
+                    framed[0] = CODEC_TAG_WB_PCM16
 
-                while (running.get()) {
-                    val read = recorder.read(pcmBuf, 0, pcmBuf.size)
-                    if (read <= 0 || !running.get()) continue
-                    if (muted.get()) continue
+                    while (running.get() && !Thread.currentThread().isInterrupted) {
+                        val read = try {
+                            recorder.read(pcmBuf, 0, pcmBuf.size)
+                        } catch (_: Throwable) {
+                            break
+                        }
+                        if (read <= 0 || !running.get()) continue
+                        if (muted.get()) continue
 
-                    System.arraycopy(pcmBuf, 0, framed, 1, read)
-                    val packet = if (read == PCM_BYTES_PER_FRAME) {
-                        framed.copyOf()
-                    } else {
-                        framed.copyOf(read + 1)
+                        System.arraycopy(pcmBuf, 0, framed, 1, read)
+                        val packet = if (read == PCM_BYTES_PER_FRAME) {
+                            framed.copyOf()
+                        } else {
+                            framed.copyOf(read + 1)
+                        }
+                        runCatching { onEncodedAudioFrame(packet, System.currentTimeMillis()) }
                     }
-                    onEncodedAudioFrame(packet, System.currentTimeMillis())
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Audio capture loop exited: ${t.message}")
+                } finally {
+                    releaseRecorderLocked(recorder)
                 }
             }
             true
@@ -141,40 +157,63 @@ class AudioCallPipeline(
     fun playDecryptedFrame(payload: ByteArray) {
         if (!running.get() || payload.size <= 1) return
         if (payload[0] != CODEC_TAG_WB_PCM16) return
-        val track = audioTrack ?: return
-        try {
-            track.write(payload, 1, payload.size - 1, AudioTrack.WRITE_NON_BLOCKING)
-        } catch (_: Throwable) {
-            // Ignore race during immediate teardown
+        synchronized(trackLock) {
+            val track = audioTrack ?: return
+            if (!running.get()) return
+            try {
+                track.write(payload, 1, payload.size - 1, AudioTrack.WRITE_NON_BLOCKING)
+            } catch (_: Throwable) {
+                // Ignore race during immediate teardown
+            }
         }
     }
 
     /**
      * Immediately halts microphone capture and releases audio hardware without awaiting
-     * any coroutine or network teardown.
+     * any coroutine or network teardown, while preventing native `read()`/`write()` races
+     * against `release()`.
      */
     fun stopImmediate() {
         running.set(false)
-        val rec = audioRecord
-        audioRecord = null
-        val track = audioTrack
-        audioTrack = null
+        muted.set(false)
 
-        runCatching { aec?.release() }
-        runCatching { ns?.release() }
-        runCatching { agc?.release() }
-        aec = null
-        ns = null
-        agc = null
-
+        val rec = synchronized(recordLock) { audioRecord }
+        // Stop hardware mic synchronously (<1ms), unblocking any active recorder.read().
         runCatching { rec?.stop() }
-        runCatching { rec?.release() }
-        runCatching { track?.pause() }
-        runCatching { track?.flush() }
-        runCatching { track?.release() }
 
-        captureThread?.interrupt()
+        val threadRef = captureThread
         captureThread = null
+        threadRef?.interrupt()
+        if (threadRef == null || !threadRef.isAlive) {
+            releaseRecorderLocked(rec)
+        }
+
+        synchronized(trackLock) {
+            val track = audioTrack
+            audioTrack = null
+            runCatching { track?.pause() }
+            runCatching { track?.flush() }
+            runCatching { track?.release() }
+        }
+    }
+
+    private fun releaseRecorderLocked(target: AudioRecord?) {
+        synchronized(recordLock) {
+            val rec = target ?: audioRecord
+            if (rec != null && (audioRecord === rec || target === rec)) {
+                if (audioRecord === rec) {
+                    audioRecord = null
+                }
+                runCatching { aec?.release() }
+                runCatching { ns?.release() }
+                runCatching { agc?.release() }
+                aec = null
+                ns = null
+                agc = null
+                runCatching { rec.stop() }
+                runCatching { rec.release() }
+            }
+        }
     }
 
     private fun attachHardwareVoiceEffects(sessionId: Int) {

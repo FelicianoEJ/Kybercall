@@ -71,12 +71,96 @@ pub struct CallLogRecord {
     pub outcome: String,
 }
 
-/// User-configurable Iroh relay endpoint.
+/// Delivery lifecycle state of an E2EE Signal chat message.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatDeliveryState {
+    Sending,
+    Sent,
+    Delivered,
+    Failed,
+}
+
+impl ChatDeliveryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sending => "sending",
+            Self::Sent => "sent",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "sending" => Self::Sending,
+            "sent" => Self::Sent,
+            "delivered" => Self::Delivered,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Persisted end-to-end encrypted 1:1 chat message stored inside SQLCipher.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageRecord {
+    pub message_id: String,
+    pub peer_id: String,
+    pub outgoing: bool,
+    pub text_utf8: String,
+    pub sent_at_ms: i64,
+    pub delivery_state: ChatDeliveryState,
+    pub read_at_ms: Option<i64>,
+    pub attachment_name: Option<String>,
+    pub attachment_mime: Option<String>,
+    pub attachment_size: Option<u64>,
+}
+
+/// Encrypted binary attachment payload stored in SQLCipher alongside its parent message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatAttachmentRecord {
+    pub message_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub data: Vec<u8>,
+}
+
+/// Compact per-contact chat preview and unread counter for the contacts list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatThreadSummary {
+    pub peer_id: String,
+    pub last_message: String,
+    pub last_message_at_ms: i64,
+    pub unread_count: u32,
+}
+
+/// Authentication strategy used when connecting to an Iroh relay server.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayAuthMode {
+    /// Open or IP-allowlisted relay requiring no client authorization header.
+    #[default]
+    None,
+    /// Iroh Services project API key (`services...` or Ed25519 PEM) used locally on-device
+    /// to mint an endpoint-bound RCAN `RelayCap::Use` bearer token (key is never sent over wire).
+    IrohServicesApiKey,
+    /// Static `Authorization: Bearer <token>` credential sent on the relay WebSocket upgrade.
+    BearerToken,
+}
+
+/// User-configurable Iroh relay endpoint with optional authentication and QUIC discovery port.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayServer {
     pub url: String,
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub auth_mode: RelayAuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_secret: Option<String>,
+    /// Optional QUIC Address Discovery (QAD) UDP port override.
+    /// `None` uses the default port (7842); `Some(0)` disables QAD (HTTPS-only relay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
 }
 
 /// Controls how Iroh uses relay servers at runtime (zero build-time lock-in).
@@ -122,6 +206,13 @@ pub enum SignalingBackendKind {
     DirectPeerOnly,
 }
 
+/// Arbitrary HTTP request header pair (e.g. `Authorization`, `X-API-Key`) for custom signaling relays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpHeaderEntry {
+    pub name: String,
+    pub value: String,
+}
+
 /// User-configured signaling or ringing relay server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalingEndpoint {
@@ -130,6 +221,8 @@ pub struct SignalingEndpoint {
     pub url: String,
     pub label: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_headers: Vec<HttpHeaderEntry>,
 }
 
 /// Portable, hot-reloadable network configuration profile stored in SQLCipher.
@@ -165,7 +258,8 @@ impl NetworkProfile {
         }
     }
 
-    /// Validates all URLs and configuration invariants before persisting or hot-reloading.
+    /// Validates all URLs, relay auth fields, custom HTTP headers, and configuration invariants
+    /// before persisting or hot-reloading.
     pub fn validate(&self) -> StorageResult<()> {
         if self.id.trim().is_empty() || self.name.trim().is_empty() {
             return Err(StorageError::InvalidNetworkProfile(
@@ -182,7 +276,7 @@ impl NetworkProfile {
             }
             IrohRelayPolicy::CustomOnly { relays } => {
                 for r in relays {
-                    validate_http_url(&r.url, "Iroh relay")?;
+                    validate_relay_server(r)?;
                 }
                 if self.force_relay_only && !relays.iter().any(|r| r.enabled) {
                     return Err(StorageError::InvalidNetworkProfile(
@@ -192,7 +286,7 @@ impl NetworkProfile {
             }
             IrohRelayPolicy::DefaultPlusCustom { relays } => {
                 for r in relays {
-                    validate_http_url(&r.url, "Iroh relay")?;
+                    validate_relay_server(r)?;
                 }
             }
         }
@@ -202,6 +296,9 @@ impl NetworkProfile {
         for ep in &self.signaling_endpoints {
             if ep.kind != SignalingBackendKind::DirectPeerOnly {
                 validate_ws_url(&ep.url, "Signaling relay")?;
+            }
+            for hdr in &ep.custom_headers {
+                validate_http_header(hdr)?;
             }
         }
         if let Some(proxy) = &self.socks5_proxy {
@@ -217,10 +314,91 @@ impl NetworkProfile {
         Ok(())
     }
 
+    /// Returns a copy of this profile with all relay secrets and sensitive signaling auth headers
+    /// stripped so it can be shared publicly without leaking API keys or bearer tokens.
+    pub fn redacted_for_sharing(&self) -> Self {
+        let redact_relays = |relays: &[RelayServer]| -> Vec<RelayServer> {
+            relays
+                .iter()
+                .map(|r| RelayServer {
+                    url: r.url.clone(),
+                    name: r.name.clone(),
+                    enabled: r.enabled,
+                    auth_mode: RelayAuthMode::None,
+                    auth_secret: None,
+                    quic_port: r.quic_port,
+                })
+                .collect()
+        };
+        let iroh_relay_policy = match &self.iroh_relay_policy {
+            IrohRelayPolicy::Disabled => IrohRelayPolicy::Disabled,
+            IrohRelayPolicy::CustomOnly { relays } => IrohRelayPolicy::CustomOnly {
+                relays: redact_relays(relays),
+            },
+            IrohRelayPolicy::DefaultPlusCustom { relays } => IrohRelayPolicy::DefaultPlusCustom {
+                relays: redact_relays(relays),
+            },
+        };
+        let signaling_endpoints = self
+            .signaling_endpoints
+            .iter()
+            .map(|ep| SignalingEndpoint {
+                id: ep.id.clone(),
+                kind: ep.kind,
+                url: ep.url.clone(),
+                label: ep.label.clone(),
+                enabled: ep.enabled,
+                custom_headers: ep
+                    .custom_headers
+                    .iter()
+                    .filter(|h| !is_sensitive_header_name(&h.name))
+                    .cloned()
+                    .collect(),
+            })
+            .collect();
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            iroh_relay_policy,
+            discovery: self.discovery.clone(),
+            signaling_endpoints,
+            force_relay_only: self.force_relay_only,
+            socks5_proxy: self.socks5_proxy.clone(),
+        }
+    }
+
+    /// Returns true if any relay or signaling endpoint in this profile carries authentication secrets.
+    pub fn contains_secrets(&self) -> bool {
+        let has_relay_secret = match &self.iroh_relay_policy {
+            IrohRelayPolicy::Disabled => false,
+            IrohRelayPolicy::CustomOnly { relays }
+            | IrohRelayPolicy::DefaultPlusCustom { relays } => relays.iter().any(|r| {
+                r.auth_mode != RelayAuthMode::None
+                    || r.auth_secret.as_deref().is_some_and(|s| !s.trim().is_empty())
+            }),
+        };
+        let has_sig_secret = self.signaling_endpoints.iter().any(|ep| {
+            ep.custom_headers
+                .iter()
+                .any(|h| is_sensitive_header_name(&h.name))
+        });
+        has_relay_secret || has_sig_secret
+    }
+
     /// Serializes the profile into a portable `scytale-net://profile?v=1&d=<base64url>` URI
     /// suitable for QR codes or link sharing.
     pub fn to_share_uri(&self) -> StorageResult<String> {
-        let json = serde_json::to_vec(self)
+        self.to_share_uri_with_options(true)
+    }
+
+    /// Serializes the profile into a portable `scytale-net://` URI, optionally stripping secrets.
+    pub fn to_share_uri_with_options(&self, include_secrets: bool) -> StorageResult<String> {
+        let to_export = if include_secrets {
+            self.clone()
+        } else {
+            self.redacted_for_sharing()
+        };
+        let json = serde_json::to_vec(&to_export)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
         let encoded = URL_SAFE_NO_PAD.encode(json);
         Ok(format!("scytale-net://profile?v=1&d={encoded}"))
@@ -251,6 +429,61 @@ impl NetworkProfile {
         profile.validate()?;
         Ok(profile)
     }
+}
+
+fn validate_relay_server(relay: &RelayServer) -> StorageResult<()> {
+    validate_http_url(&relay.url, "Iroh relay")?;
+    if relay.enabled && relay.auth_mode != RelayAuthMode::None {
+        let secret = relay.auth_secret.as_deref().map(str::trim).unwrap_or("");
+        if secret.is_empty() {
+            return Err(StorageError::InvalidNetworkProfile(format!(
+                "relay '{}' has auth enabled but no API key or bearer token was provided",
+                relay.name
+            )));
+        }
+        let is_pem = relay.auth_mode == RelayAuthMode::IrohServicesApiKey
+            && secret.starts_with("-----BEGIN ");
+        if !is_pem && (secret.contains('\r') || secret.contains('\n')) {
+            return Err(StorageError::InvalidNetworkProfile(format!(
+                "relay '{}' auth secret must not contain line breaks",
+                relay.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_http_header(hdr: &HttpHeaderEntry) -> StorageResult<()> {
+    let name = hdr.name.trim();
+    if name.is_empty()
+        || name.contains(':')
+        || name.contains('\r')
+        || name.contains('\n')
+        || name.chars().any(|c| c.is_whitespace())
+    {
+        return Err(StorageError::InvalidNetworkProfile(format!(
+            "invalid HTTP header name '{}'",
+            hdr.name
+        )));
+    }
+    if hdr.value.contains('\r') || hdr.value.contains('\n') {
+        return Err(StorageError::InvalidNetworkProfile(format!(
+            "HTTP header '{}' value must not contain line breaks",
+            hdr.name
+        )));
+    }
+    Ok(())
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "authorization"
+        || lower == "cookie"
+        || lower == "proxy-authorization"
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("token")
+        || lower.contains("secret")
 }
 
 fn validate_http_url(raw: &str, label: &str) -> StorageResult<()> {

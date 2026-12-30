@@ -1,6 +1,7 @@
 package org.scytale.app.ui.contacts
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,7 +11,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,8 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallReceived
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -40,7 +40,6 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -49,14 +48,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.scytale.app.ui.theme.LocalScytaleGlassStyle
 import org.scytale.app.ui.theme.ScytaleAmber
 import org.scytale.app.ui.theme.ScytaleCrimson
-import org.scytale.app.ui.theme.ScytaleCyan
-import org.scytale.app.ui.theme.ScytaleEmerald
+import org.scytale.app.ui.theme.ScytaleGlassCard
+import org.scytale.app.ui.theme.scytaleGlass
+import org.scytale.app.ui.theme.scytaleGlassTopBarColors
 import uniffi.scytale_ffi.FfiCallLogEntry
+import uniffi.scytale_ffi.FfiChatThreadSummary
 import uniffi.scytale_ffi.FfiContactInfo
 import uniffi.scytale_ffi.FfiIrohRelayPolicy
 import uniffi.scytale_ffi.FfiNetworkProfile
@@ -68,9 +71,11 @@ import java.util.Date
 @Composable
 fun ContactsScreen(
     contacts: List<FfiContactInfo>,
+    chatSummaries: Map<String, FfiChatThreadSummary>,
     callHistory: List<FfiCallLogEntry>,
     activeProfile: FfiNetworkProfile?,
     identityAlert: Pair<String, String>?,
+    onOpenChat: (FfiContactInfo) -> Unit,
     onVoiceCall: (FfiContactInfo) -> Unit,
     onVideoCall: (FfiContactInfo) -> Unit,
     onOpenSafetyNumber: (peerId: String) -> Unit,
@@ -81,8 +86,12 @@ fun ContactsScreen(
     onDismissIdentityAlert: () -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    val cs = MaterialTheme.colorScheme
+    val glass = LocalScytaleGlassStyle.current
 
     Scaffold(
+        containerColor = Color.Transparent,
+        contentColor = cs.onBackground,
         topBar = {
             TopAppBar(
                 title = {
@@ -91,28 +100,28 @@ fun ContactsScreen(
                         Text(
                             text = "Signal PQXDH · RFC 9605 SFrame",
                             style = MaterialTheme.typography.labelSmall,
-                            color = ScytaleEmerald
+                            color = cs.primary
                         )
                     }
                 },
                 actions = {
-                    IconButton(onClick = onOpenNetworkConnections) {
-                        Icon(Icons.Default.Hub, contentDescription = "Network Connections", tint = ScytaleCyan)
-                    }
                     IconButton(onClick = onOpenSettings) {
                         Icon(Icons.Default.Settings, contentDescription = "Settings")
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
-                )
+                colors = scytaleGlassTopBarColors()
             )
         },
         floatingActionButton = {
             FloatingActionButton(
                 onClick = onOpenPairing,
-                containerColor = ScytaleEmerald,
-                contentColor = MaterialTheme.colorScheme.onPrimary
+                containerColor = if (glass.isPitchBlackOled) Color.Black else cs.primary,
+                contentColor = if (glass.isPitchBlackOled) cs.primary else cs.onPrimary,
+                modifier = if (glass.isPitchBlackOled) {
+                    Modifier.border(1.5.dp, cs.primary.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                } else {
+                    Modifier
+                }
             ) {
                 Icon(Icons.Default.QrCode2, contentDescription = "Pair Peer via QR")
             }
@@ -135,7 +144,7 @@ fun ContactsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                    colors = CardDefaults.cardColors(containerColor = cs.errorContainer)
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
@@ -146,13 +155,13 @@ fun ContactsScreen(
                             Text(
                                 text = "Identity Key Changed!",
                                 style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onErrorContainer
+                                color = cs.onErrorContainer
                             )
                         }
                         Text(
                             text = "Calls with peer ${identityAlert.first.take(12)}… are blocked until you re-verify Safety Numbers.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onErrorContainer
+                            color = cs.onErrorContainer
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(onClick = { onOpenSafetyNumber(identityAlert.first) }) {
@@ -168,9 +177,19 @@ fun ContactsScreen(
 
             TabRow(
                 selectedTabIndex = selectedTab,
-                containerColor = MaterialTheme.colorScheme.background
+                containerColor = when {
+                    glass.isPitchBlackOled -> Color.Black
+                    glass.enabled -> glass.barFill.copy(alpha = glass.barFill.alpha * 0.72f)
+                    else -> cs.surface
+                }
             ) {
-                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Contacts (${contacts.size})") })
+                val totalUnread = chatSummaries.values.sumOf { it.unreadCount.toInt() }
+                val contactsTabTitle = if (totalUnread > 0) {
+                    "Contacts (${contacts.size}) · $totalUnread"
+                } else {
+                    "Contacts (${contacts.size})"
+                }
+                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text(contactsTabTitle) })
                 Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("History") })
             }
 
@@ -191,6 +210,8 @@ fun ContactsScreen(
                         items(contacts, key = { it.peerId }) { contact ->
                             ContactCard(
                                 contact = contact,
+                                chatSummary = chatSummaries[contact.peerId],
+                                onOpenChat = { onOpenChat(contact) },
                                 onVoiceCall = { onVoiceCall(contact) },
                                 onVideoCall = { onVideoCall(contact) },
                                 onOpenSafetyNumber = { onOpenSafetyNumber(contact.peerId) }
@@ -209,7 +230,7 @@ fun ContactsScreen(
                             Text(
                                 text = "No encrypted calls recorded yet.",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = cs.onSurfaceVariant,
                                 modifier = Modifier.padding(16.dp)
                             )
                         }
@@ -231,6 +252,7 @@ private fun ActiveNetworkStatusBar(
     profile: FfiNetworkProfile?,
     onClick: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     val summary = remember(profile) {
         if (profile == null) {
             "Initializing P2P transport…"
@@ -254,8 +276,7 @@ private fun ActiveNetworkStatusBar(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .scytaleGlass(shape = RoundedCornerShape(14.dp), elevated = true)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -265,12 +286,12 @@ private fun ActiveNetworkStatusBar(
             modifier = Modifier
                 .size(10.dp)
                 .clip(CircleShape)
-                .background(ScytaleEmerald)
+                .background(cs.primary)
         )
         Text(
             text = summary,
             style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = cs.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
@@ -278,7 +299,7 @@ private fun ActiveNetworkStatusBar(
         Text(
             text = "Configure",
             style = MaterialTheme.typography.labelMedium,
-            color = ScytaleCyan
+            color = cs.secondary
         )
     }
 }
@@ -286,74 +307,193 @@ private fun ActiveNetworkStatusBar(
 @Composable
 private fun ContactCard(
     contact: FfiContactInfo,
+    chatSummary: FfiChatThreadSummary?,
+    onOpenChat: () -> Unit,
     onVoiceCall: () -> Unit,
     onVideoCall: () -> Unit,
     onOpenSafetyNumber: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     val (badgeLabel, badgeColor) = when (contact.trustState) {
-        FfiTrustState.VERIFIED -> "Verified" to ScytaleEmerald
+        FfiTrustState.VERIFIED -> "Verified" to cs.primary
         FfiTrustState.UNVERIFIED -> "Unverified" to ScytaleAmber
-        FfiTrustState.IDENTITY_CHANGED -> "Identity Changed!" to ScytaleCrimson
+        FfiTrustState.IDENTITY_CHANGED -> "Key Changed!" to ScytaleCrimson
+    }
+    val shortId = remember(contact.peerId) {
+        if (contact.peerId.length > 18) {
+            "${contact.peerId.take(10)}…${contact.peerId.takeLast(6)}"
+        } else {
+            contact.peerId
+        }
     }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(16.dp)
+    ScytaleGlassCard(
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(
+            // Top row: tappable header opening encrypted chat + unread pill + trust status pill
+            Row(
                 modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenChat),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = contact.alias.take(1).uppercase(),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = ScytaleEmerald
-                )
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = contact.alias,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
                 ) {
+                    Text(
+                        text = contact.alias.take(1).uppercase(),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = badgeColor
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = contact.alias,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = cs.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        val unread = chatSummary?.unreadCount?.toInt() ?: 0
+                        if (unread > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(cs.primary)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (unread > 99) "99+" else unread.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cs.onPrimary
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = chatSummary?.lastMessage?.takeIf { it.isNotBlank() } ?: shortId,
+                        style = if (chatSummary != null) {
+                            MaterialTheme.typography.bodySmall
+                        } else {
+                            MaterialTheme.typography.labelSmall
+                        },
+                        fontFamily = if (chatSummary != null) FontFamily.Default else FontFamily.Monospace,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(badgeColor.copy(alpha = 0.16f))
+                        .clickable(onClick = onOpenSafetyNumber)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.VerifiedUser,
+                        contentDescription = null,
+                        tint = badgeColor,
+                        modifier = Modifier.size(14.dp)
+                    )
                     Text(
                         text = badgeLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = badgeColor
                     )
-                    Text(
-                        text = "· ${contact.peerId.take(10)}…",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
-            IconButton(onClick = onOpenSafetyNumber) {
-                Icon(Icons.Default.VerifiedUser, contentDescription = "Safety Number", tint = badgeColor)
-            }
-            IconButton(onClick = onVoiceCall) {
-                Icon(Icons.Default.Call, contentDescription = "Voice Call", tint = ScytaleEmerald)
-            }
-            IconButton(onClick = onVideoCall) {
-                Icon(Icons.Default.Videocam, contentDescription = "Video Call", tint = ScytaleCyan)
+
+            // Bottom action bar: Chat, Voice, Video, and Verify controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ContactActionChip(
+                    icon = Icons.AutoMirrored.Filled.Chat,
+                    label = "Chat",
+                    tint = cs.primary,
+                    onClick = onOpenChat,
+                    modifier = Modifier.weight(1f)
+                )
+                ContactActionChip(
+                    icon = Icons.Default.Call,
+                    label = "Voice",
+                    tint = cs.primary,
+                    onClick = onVoiceCall,
+                    modifier = Modifier.weight(1f)
+                )
+                ContactActionChip(
+                    icon = Icons.Default.Videocam,
+                    label = "Video",
+                    tint = cs.secondary,
+                    onClick = onVideoCall,
+                    modifier = Modifier.weight(1f)
+                )
+                ContactActionChip(
+                    icon = Icons.Default.VerifiedUser,
+                    label = "Verify",
+                    tint = badgeColor,
+                    onClick = onOpenSafetyNumber,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun ContactActionChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .scytaleGlass(shape = RoundedCornerShape(12.dp), elevated = true)
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.size(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
     }
 }
 
@@ -362,9 +502,8 @@ private fun EmptyContactsCard(
     onOpenPairing: () -> Unit,
     onOpenLoopbackTest: () -> Unit,
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(18.dp),
+    ScytaleGlassCard(
+        shape = RoundedCornerShape(20.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -391,14 +530,12 @@ private fun EmptyContactsCard(
 
 @Composable
 private fun CallHistoryRow(entry: FfiCallLogEntry, alias: String) {
+    val cs = MaterialTheme.colorScheme
     val timeLabel = remember(entry.startedAtMs) {
         DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
             .format(Date(entry.startedAtMs))
     }
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(14.dp)
-    ) {
+    ScytaleGlassCard(shape = RoundedCornerShape(16.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -413,20 +550,20 @@ private fun CallHistoryRow(entry: FfiCallLogEntry, alias: String) {
                     Icons.AutoMirrored.Filled.CallReceived
                 },
                 contentDescription = null,
-                tint = if (entry.outgoing) ScytaleCyan else ScytaleEmerald
+                tint = if (entry.outgoing) cs.secondary else cs.primary
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(alias, style = MaterialTheme.typography.titleMedium)
                 Text(
                     text = "${if (entry.withVideo) "Video" else "Voice"} · ${entry.durationSecs}s · $timeLabel",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = cs.onSurfaceVariant
                 )
             }
             Text(
                 text = entry.outcome,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = cs.onSurfaceVariant
             )
         }
     }

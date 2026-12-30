@@ -73,14 +73,20 @@ class ScytaleCallService : Service() {
         }
 
         fun stopCallService(context: Context) {
-            context.stopService(Intent(context, ScytaleCallService::class.java))
+            runCatching {
+                context.stopService(Intent(context, ScytaleCallService::class.java))
+            }
         }
 
         private fun startForegroundCompat(context: Context, intent: Intent) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }.onFailure { err ->
+                android.util.Log.w("ScytaleCallSvc", "FGS start skipped: ${err.message}")
             }
         }
     }
@@ -247,22 +253,34 @@ class ScytaleCallService : Service() {
         includeMic: Boolean,
         includeCamera: Boolean,
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-            if (includeMic) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            if (includeCamera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            startForeground(NOTIFICATION_ID, notification, types)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            var types = 0
-            if (includeMic) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            if (includeCamera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            if (types != 0) {
-                startForeground(NOTIFICATION_ID, notification, types)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                if (includeMic) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (includeCamera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                try {
+                    startForeground(NOTIFICATION_ID, notification, types)
+                } catch (_: SecurityException) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                    )
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                var types = 0
+                if (includeMic) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (includeCamera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                if (types != 0) {
+                    startForeground(NOTIFICATION_ID, notification, types)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        }.onFailure { err ->
+            android.util.Log.w("ScytaleCallSvc", "startTypedForeground skipped: ${err.message}")
         }
     }
 

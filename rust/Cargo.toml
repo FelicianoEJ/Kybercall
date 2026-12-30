@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
@@ -25,7 +25,10 @@ sframe = { version = "2.1.1", default-features = false, features = ["rust-crypto
 # Serverless P2P QUIC & Media over QUIC (moq-lite-07)
 # Post-quantum ML-KEM TLS 1.3 via ring (cleanly cross-compiles with Android NDK)
 iroh = { version = "1.7.0", default-features = false, features = ["metrics", "portmapper", "tls-ring-ml-kem"] }
+iroh-relay = { version = "1.7.0", default-features = false }
+iroh-services = { version = "2.1.0", default-features = false }
 iroh-mdns-sd = "=0.1.0-pre1"
+data-encoding = "2.9"
 moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50fafec228ebb314f502af4d5b0af850ee" }
 moq-net = { git = "https://github.com/moq-dev/moq", rev = "333b92575f", features = ["async"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

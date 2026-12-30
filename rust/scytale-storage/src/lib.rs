@@ -9,8 +9,10 @@ pub mod vault;
 
 pub use error::{StorageError, StorageResult};
 pub use models::{
-    CallLogRecord, ContactRecord, DiscoveryConfig, IrohRelayPolicy, LocalDeviceRecord,
-    NetworkProfile, RelayServer, SignalingBackendKind, SignalingEndpoint, TrustState,
+    CallLogRecord, ChatAttachmentRecord, ChatDeliveryState, ChatMessageRecord, ChatThreadSummary,
+    ContactRecord, DiscoveryConfig, HttpHeaderEntry, IrohRelayPolicy, LocalDeviceRecord,
+    NetworkProfile, RelayAuthMode, RelayServer, SignalingBackendKind, SignalingEndpoint,
+    TrustState,
 };
 pub use signal_store::SignalStoreHandles;
 pub use vault::ScytaleVault;
@@ -261,7 +263,7 @@ mod tests {
         assert_eq!(active.id, "default-lan");
         assert!(active.signaling_endpoints.is_empty());
 
-        // User adds a fully custom self-hosted profile at runtime
+        // User adds a fully custom self-hosted profile with relay auth & signaling headers
         let custom = NetworkProfile {
             id: "self-hosted".into(),
             name: "My Private Relays".into(),
@@ -270,6 +272,9 @@ mod tests {
                     url: "https://relay.example.org".into(),
                     name: "Home Relay".into(),
                     enabled: true,
+                    auth_mode: RelayAuthMode::BearerToken,
+                    auth_secret: Some("super-secret-relay-token".into()),
+                    quic_port: Some(7842),
                 }],
             },
             discovery: DiscoveryConfig {
@@ -283,23 +288,84 @@ mod tests {
                 url: "wss://nostr.example.org".into(),
                 label: "Private Nostr".into(),
                 enabled: true,
+                custom_headers: vec![
+                    HttpHeaderEntry {
+                        name: "Authorization".into(),
+                        value: "Bearer nostr-key".into(),
+                    },
+                    HttpHeaderEntry {
+                        name: "X-Client".into(),
+                        value: "scytale".into(),
+                    },
+                ],
             }],
             force_relay_only: true,
             socks5_proxy: Some("socks5h://127.0.0.1:9050".into()),
         };
 
-        // Portable scytale-net:// URI round-trip
+        assert!(custom.contains_secrets());
+
+        // Portable scytale-net:// URI round-trip (with secrets)
         let uri = custom.to_share_uri().expect("to uri");
         assert!(uri.starts_with("scytale-net://profile?v=1&d="));
         let imported = NetworkProfile::from_uri_or_json(&uri).expect("from uri");
         assert_eq!(imported, custom);
 
+        // Redacted sharing URI strips relay secrets and sensitive Authorization header
+        let safe_uri = custom
+            .to_share_uri_with_options(false)
+            .expect("redacted uri");
+        let redacted = NetworkProfile::from_uri_or_json(&safe_uri).expect("from redacted uri");
+        assert!(!redacted.contains_secrets());
+        assert_eq!(redacted.signaling_endpoints[0].custom_headers.len(), 1);
+        assert_eq!(redacted.signaling_endpoints[0].custom_headers[0].name, "X-Client");
+
         vault.save_network_profile(&imported, true, 12345).expect("save");
         assert_eq!(vault.get_active_network_profile().expect("active"), custom);
+
+        // Backwards compatibility: legacy JSON missing auth_mode/auth_secret/quic_port/custom_headers
+        let legacy_json = r#"{
+            "id": "legacy-1",
+            "name": "Legacy",
+            "iroh_relay_policy": {
+                "CustomOnly": {
+                    "relays": [{ "url": "https://legacy.example.org", "name": "Old", "enabled": true }]
+                }
+            },
+            "discovery": { "enable_mdns": true, "custom_pkarr_url": null, "enable_public_dns_lookup": false },
+            "signaling_endpoints": [
+                { "id": "s1", "kind": "NostrRelay", "url": "wss://legacy.example.org", "label": "Old", "enabled": true }
+            ],
+            "force_relay_only": false,
+            "socks5_proxy": null
+        }"#;
+        let parsed_legacy = NetworkProfile::from_uri_or_json(legacy_json).expect("legacy parse");
+        assert!(!parsed_legacy.contains_secrets());
 
         // Invalid profile (force_relay_only with disabled relays) rejected
         let mut invalid = NetworkProfile::zero_server_lan_default();
         invalid.force_relay_only = true;
         assert!(invalid.validate().is_err());
+
+        // Enabled relay with auth_mode != None and missing secret must be rejected
+        let bad_auth = NetworkProfile {
+            id: "bad-auth".into(),
+            name: "Bad Auth".into(),
+            iroh_relay_policy: IrohRelayPolicy::CustomOnly {
+                relays: vec![RelayServer {
+                    url: "https://relay.example.org".into(),
+                    name: "Missing Key".into(),
+                    enabled: true,
+                    auth_mode: RelayAuthMode::IrohServicesApiKey,
+                    auth_secret: None,
+                    quic_port: None,
+                }],
+            },
+            discovery: DiscoveryConfig::default(),
+            signaling_endpoints: Vec::new(),
+            force_relay_only: false,
+            socks5_proxy: None,
+        };
+        assert!(bad_auth.validate().is_err());
     }
 }

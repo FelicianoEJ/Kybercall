@@ -52,6 +52,8 @@ class ScytaleTelecomManager(context: Context) {
     @Volatile
     private var disconnectSignal: CompletableDeferred<DisconnectCause>? = null
 
+    private val locallyEnded = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun registerApp() {
         runCatching {
             callsManager.registerAppWithTelecom(
@@ -77,6 +79,7 @@ class ScytaleTelecomManager(context: Context) {
         onMuteChanged: (Boolean) -> Unit,
     ) {
         endTelecomCall(DisconnectCause.LOCAL)
+        locallyEnded.set(false)
 
         val attributes = CallAttributesCompat(
             displayName = peerAlias,
@@ -105,7 +108,9 @@ class ScytaleTelecomManager(context: Context) {
                         onSystemAnswer(callType == CallAttributesCompat.CALL_TYPE_VIDEO_CALL)
                     },
                     onDisconnect = { _ ->
-                        onSystemDisconnect()
+                        if (!locallyEnded.get()) {
+                            runCatching { onSystemDisconnect() }
+                        }
                         endLatch.complete(DisconnectCause(DisconnectCause.LOCAL))
                     },
                     onSetActive = { },
@@ -124,9 +129,14 @@ class ScytaleTelecomManager(context: Context) {
                         }
                     }
                     val muteJob = launch {
+                        var initializedMute = false
                         isMuted.collect { m ->
+                            val prev = _telecomMuted.value
                             _telecomMuted.value = m
-                            onMuteChanged(m)
+                            if (initializedMute && m != prev && !locallyEnded.get()) {
+                                onMuteChanged(m)
+                            }
+                            initializedMute = true
                         }
                     }
 
@@ -178,6 +188,7 @@ class ScytaleTelecomManager(context: Context) {
     }
 
     fun endTelecomCall(causeCode: Int = DisconnectCause.LOCAL) {
+        locallyEnded.set(true)
         disconnectSignal?.complete(DisconnectCause(causeCode))
         disconnectSignal = null
         activeScope = null

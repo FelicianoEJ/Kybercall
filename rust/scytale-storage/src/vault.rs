@@ -7,7 +7,10 @@ use scytale_crypto::{DEFAULT_DEVICE_ID, GeneratedLocalIdentity};
 use zeroize::Zeroize;
 
 use crate::error::{StorageError, StorageResult};
-use crate::models::{CallLogRecord, ContactRecord, LocalDeviceRecord, NetworkProfile, TrustState};
+use crate::models::{
+    CallLogRecord, ChatAttachmentRecord, ChatDeliveryState, ChatMessageRecord, ChatThreadSummary,
+    ContactRecord, LocalDeviceRecord, NetworkProfile, TrustState,
+};
 use crate::signal_store::SignalStoreHandles;
 
 const SCHEMA_SQL: &str = r#"
@@ -90,6 +93,27 @@ CREATE TABLE IF NOT EXISTS call_history (
     started_at_ms INTEGER NOT NULL,
     duration_secs INTEGER NOT NULL,
     outcome TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    message_id TEXT PRIMARY KEY,
+    peer_id TEXT NOT NULL,
+    outgoing INTEGER NOT NULL,
+    text_utf8 TEXT NOT NULL,
+    sent_at_ms INTEGER NOT NULL,
+    delivery_state TEXT NOT NULL,
+    read_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_peer_time
+    ON chat_messages(peer_id, sent_at_ms);
+
+CREATE TABLE IF NOT EXISTS chat_attachments (
+    message_id TEXT PRIMARY KEY,
+    file_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    data BLOB NOT NULL
 );
 "#;
 
@@ -630,6 +654,202 @@ impl ScytaleVault {
         }
         Ok(out)
     }
+
+    // ---- End-to-End Encrypted Chat Messages ----
+
+    pub fn insert_chat_message(&self, msg: &ChatMessageRecord) -> StorageResult<bool> {
+        let conn = self.conn.lock().expect("vault mutex poisoned");
+        let affected = conn.execute(
+            "INSERT OR IGNORE INTO chat_messages
+             (message_id, peer_id, outgoing, text_utf8, sent_at_ms, delivery_state, read_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                msg.message_id,
+                msg.peer_id,
+                i32::from(msg.outgoing),
+                msg.text_utf8,
+                msg.sent_at_ms,
+                msg.delivery_state.as_str(),
+                msg.read_at_ms
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn insert_chat_attachment(&self, att: &ChatAttachmentRecord) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("vault mutex poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO chat_attachments
+             (message_id, file_name, mime_type, size_bytes, data)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                att.message_id,
+                att.file_name,
+                att.mime_type,
+                att.size_bytes as i64,
+                att.data
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_chat_attachment(&self, message_id: &str) -> StorageResult<Option<ChatAttachmentRecord>> {
+        let conn = self.conn.lock().expect("vault mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT message_id, file_name, mime_type, size_bytes, data
+                 FROM chat_attachments WHERE message_id = ?1",
+                params![message_id],
+                |r| {
+                    Ok(ChatAttachmentRecord {
+                        message_id: r.get(0)?,
+                        file_name: r.get(1)?,
+                        mime_type: r.get(2)?,
+                        size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                        data: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn update_chat_delivery_state(
+        &self,
+        message_id: &str,
+        state: ChatDeliveryState,
+    ) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("vault mutex poisoned");
+        conn.execute(
+            "UPDATE chat_messages SET delivery_state = ?1 WHERE message_id = ?2",
+            params![state.as_str(), message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_chat_message(&self, message_id: &str) -> StorageResult<Option<ChatMessageRecord>> {
+        let conn = self.conn.lock().expect("vault mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT m.message_id, m.peer_id, m.outgoing, m.text_utf8, m.sent_at_ms,
+                        m.delivery_state, m.read_at_ms,
+                        a.file_name, a.mime_type, a.size_bytes
+                 FROM chat_messages m
+                 LEFT JOIN chat_attachments a ON a.message_id = m.message_id
+                 WHERE m.message_id = ?1",
+                params![message_id],
+                row_to_chat_message,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Returns the most recent `limit` messages with `peer_id`, ordered oldest-to-newest for display.
+    pub fn list_chat_messages(
+        &self,
+        peer_id: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<ChatMessageRecord>> {
+        let conn = self.conn.lock().expect("vault mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT message_id, peer_id, outgoing, text_utf8, sent_at_ms, delivery_state,
+                    read_at_ms, file_name, mime_type, size_bytes
+             FROM (
+                 SELECT m.message_id, m.peer_id, m.outgoing, m.text_utf8, m.sent_at_ms,
+                        m.delivery_state, m.read_at_ms,
+                        a.file_name, a.mime_type, a.size_bytes
+                 FROM chat_messages m
+                 LEFT JOIN chat_attachments a ON a.message_id = m.message_id
+                 WHERE m.peer_id = ?1
+                 ORDER BY m.sent_at_ms DESC, m.rowid DESC
+                 LIMIT ?2
+             )
+             ORDER BY sent_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![peer_id, limit as i64], row_to_chat_message)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_chat_read(&self, peer_id: &str, read_at_ms: i64) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("vault mutex poisoned");
+        conn.execute(
+            "UPDATE chat_messages
+             SET read_at_ms = ?1
+             WHERE peer_id = ?2 AND outgoing = 0 AND read_at_ms IS NULL",
+            params![read_at_ms, peer_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_chat_summaries(&self) -> StorageResult<Vec<ChatThreadSummary>> {
+        let conn = self.conn.lock().expect("vault mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT m.peer_id,
+                    m.text_utf8,
+                    m.sent_at_ms,
+                    (SELECT COUNT(*)
+                     FROM chat_messages u
+                     WHERE u.peer_id = m.peer_id AND u.outgoing = 0 AND u.read_at_ms IS NULL) AS unread_count,
+                    a.file_name,
+                    a.mime_type
+             FROM chat_messages m
+             INNER JOIN (
+                 SELECT peer_id, MAX(rowid) AS max_rowid
+                 FROM chat_messages
+                 GROUP BY peer_id
+             ) latest ON latest.peer_id = m.peer_id AND latest.max_rowid = m.rowid
+             LEFT JOIN chat_attachments a ON a.message_id = m.message_id
+             ORDER BY m.sent_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let text: String = r.get(1)?;
+            let att_name: Option<String> = r.get(4)?;
+            let att_mime: Option<String> = r.get(5)?;
+            let preview = if !text.is_empty() {
+                text
+            } else if let Some(mime) = att_mime
+                && mime.starts_with("image/")
+            {
+                "📷 Photo".to_string()
+            } else if let Some(name) = att_name {
+                format!("📎 {name}")
+            } else {
+                String::new()
+            };
+            Ok(ChatThreadSummary {
+                peer_id: r.get(0)?,
+                last_message: preview,
+                last_message_at_ms: r.get(2)?,
+                unread_count: r.get::<_, i64>(3)?.max(0) as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_chat_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessageRecord> {
+    let state_str: String = r.get(5)?;
+    let size_opt: Option<i64> = r.get(9)?;
+    Ok(ChatMessageRecord {
+        message_id: r.get(0)?,
+        peer_id: r.get(1)?,
+        outgoing: r.get::<_, i32>(2)? != 0,
+        text_utf8: r.get(3)?,
+        sent_at_ms: r.get(4)?,
+        delivery_state: ChatDeliveryState::from_db(&state_str),
+        read_at_ms: r.get(6)?,
+        attachment_name: r.get(7)?,
+        attachment_mime: r.get(8)?,
+        attachment_size: size_opt.map(|s| s.max(0) as u64),
+    })
 }
 
 fn row_to_contact(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContactRecord> {

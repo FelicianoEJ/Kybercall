@@ -1,22 +1,35 @@
 use std::str::FromStr;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
-use iroh::endpoint::{Connection, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMode, RelayUrl, SecretKey};
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
+use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Watcher,
+};
 use iroh_mdns_sd::MdnsAddressLookup;
+use iroh_relay::RelayQuicConfig;
 use prost::Message;
-use scytale_storage::{IrohRelayPolicy, NetworkProfile, SignalingBackendKind};
+use scytale_storage::{
+    DiscoveryConfig, HttpHeaderEntry, IrohRelayPolicy, NetworkProfile, RelayAuthMode, RelayServer,
+    SignalingBackendKind,
+};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+use tracing::{info, warn};
 use url::Url;
 
 use crate::CONTROL_ALPN;
 use crate::error::{SignalingError, SignalingResult};
 use crate::proto::WireEnvelope;
 
-/// Maximum wire envelope frame size on `/scytale/ctrl/1` (256 KiB).
-pub const MAX_WIRE_FRAME_BYTES: usize = 256 * 1024;
+/// Maximum wire envelope frame size on `/scytale/ctrl/1` (16 MiB, supports encrypted photos & docs).
+pub const MAX_WIRE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Lifetime of locally minted endpoint-scoped Iroh Services relay RCAN tokens (30 days).
+const RELAY_TOKEN_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 30);
 
 static RUSTLS_INIT: Once = Once::new();
 
@@ -28,31 +41,171 @@ pub fn install_rustls_ring_provider() {
     });
 }
 
-/// Converts a runtime `IrohRelayPolicy` into an `iroh::RelayMode`.
-pub fn relay_mode_from_policy(policy: &IrohRelayPolicy) -> SignalingResult<RelayMode> {
-    match policy {
-        IrohRelayPolicy::Disabled => Ok(RelayMode::Disabled),
-        IrohRelayPolicy::CustomOnly { relays } => {
-            let mut urls = Vec::new();
-            for relay in relays.iter().filter(|r| r.enabled) {
-                let parsed = RelayUrl::from_str(&relay.url).map_err(|e| {
-                    SignalingError::Iroh(format!("invalid relay url '{}': {e}", relay.url))
+/// Live connection and authentication status of an active Iroh home relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayConnectionStatus {
+    pub url: String,
+    pub connected: bool,
+    pub auth_denied_reason: Option<String>,
+    pub protocol_incompatible: bool,
+    pub last_error: Option<String>,
+}
+
+/// Mints an endpoint-bound `RelayCap::Use` RCAN bearer token locally on-device from an
+/// Iroh Services API key (`services...` ticket or OpenSSH Ed25519 PEM private key).
+///
+/// The project API secret itself is never transmitted over the network — only the scoped,
+/// signed capability token bound to `local_endpoint_id` is sent in `Authorization: Bearer ...`.
+pub fn mint_iroh_services_relay_token(
+    secret_str: &str,
+    local_endpoint_id: EndpointId,
+) -> SignalingResult<String> {
+    let trimmed = secret_str.trim();
+    if trimmed.is_empty() {
+        return Err(SignalingError::Iroh(
+            "Iroh Services API key cannot be empty".into(),
+        ));
+    }
+
+    let api_token = if trimmed.starts_with("-----BEGIN ") {
+        iroh_services::caps::create_api_token_from_openssh_pem(
+            trimmed,
+            local_endpoint_id,
+            RELAY_TOKEN_TTL,
+            iroh_services::caps::Caps::relay_use(),
+        )
+        .map_err(|e| {
+            SignalingError::Iroh(format!("invalid OpenSSH Ed25519 private key for relay auth: {e}"))
+        })?
+    } else {
+        let api_secret = iroh_services::ApiSecret::from_str(trimmed).map_err(|e| {
+            SignalingError::Iroh(format!(
+                "invalid Iroh Services API key (expected 'services...' key from services.iroh.computer): {e}"
+            ))
+        })?;
+        iroh_services::caps::create_api_token_from_secret_key(
+            api_secret.secret,
+            local_endpoint_id,
+            RELAY_TOKEN_TTL,
+            iroh_services::caps::Caps::relay_use(),
+        )
+    };
+
+    let mut token = data_encoding::BASE32_NOPAD.encode(&api_token.encode());
+    token.make_ascii_lowercase();
+    Ok(token)
+}
+
+/// Builds an `iroh::RelayConfig` for a single user-configured `RelayServer`, resolving any
+/// authentication credentials and optional QUIC Address Discovery (QAD) UDP port override.
+pub fn build_relay_config(
+    relay: &RelayServer,
+    local_endpoint_id: EndpointId,
+) -> SignalingResult<RelayConfig> {
+    let parsed = RelayUrl::from_str(relay.url.trim()).map_err(|e| {
+        SignalingError::Iroh(format!("invalid relay url '{}': {e}", relay.url))
+    })?;
+    let quic = match relay.quic_port {
+        Some(0) => None,
+        Some(port) => Some(RelayQuicConfig::new(port)),
+        None => Some(RelayQuicConfig::default()),
+    };
+    let mut cfg = RelayConfig::new(parsed, quic);
+
+    match relay.auth_mode {
+        RelayAuthMode::None => {}
+        RelayAuthMode::IrohServicesApiKey => {
+            let secret = relay
+                .auth_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SignalingError::Iroh(format!(
+                        "relay '{}' requires an Iroh Services API key",
+                        relay.name
+                    ))
                 })?;
-                urls.push(parsed);
+            let minted = mint_iroh_services_relay_token(secret, local_endpoint_id)?;
+            cfg = cfg.with_auth_token(minted);
+        }
+        RelayAuthMode::BearerToken => {
+            let raw = relay
+                .auth_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SignalingError::Iroh(format!(
+                        "relay '{}' requires a bearer token",
+                        relay.name
+                    ))
+                })?;
+            // Allow users to paste either "<token>" or "Bearer <token>" cleanly
+            let clean = raw
+                .strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+                .map(str::trim)
+                .unwrap_or(raw);
+            cfg = cfg.with_auth_token(clean.to_string());
+        }
+    }
+
+    Ok(cfg)
+}
+
+/// Exposes the Android `JavaVM` and `ApplicationContext` to Iroh's `n0-dns-resolver` so Iroh can
+/// read live Wi-Fi & cellular system DNS servers (including IPv6 NAT64 / DNS64 carriers) via JNI.
+///
+/// # Safety
+/// Both `java_vm` and `application_context` (a JNI global reference) must remain valid for the
+/// lifetime of the process, and this function must be called at most once.
+#[cfg(target_os = "android")]
+pub unsafe fn install_android_jni_context(
+    java_vm: *mut std::ffi::c_void,
+    application_context: *mut std::ffi::c_void,
+) {
+    unsafe {
+        iroh::dns::install_android_jni_context(java_vm, application_context);
+    }
+}
+
+/// Returns Iroh's built-in default public relay URLs (used as rendezvous hints when
+/// `IrohRelayPolicy::DefaultPlusCustom` is active without Public DNS / Pkarr lookup).
+pub fn default_relay_urls() -> Vec<RelayUrl> {
+    RelayMode::Default.relay_map().urls::<Vec<_>>()
+}
+
+/// Converts a runtime `IrohRelayPolicy` into an `iroh::RelayMode` (including per-relay auth tokens).
+///
+/// Note: For `Disabled` or an empty `CustomOnly` list we intentionally return
+/// `RelayMode::Custom(RelayMap::empty())` instead of `RelayMode::Disabled`. In Iroh 1.7.0,
+/// `RelayMode::Disabled` omits `TransportConfig::Relay` at `Endpoint::bind()` time, which prevents
+/// any later `endpoint.insert_relay(...)` hot-reload from ever connecting without an app restart.
+/// An empty `RelayMap` contacts zero external servers while keeping a dormant `RelayTransport`
+/// ready for instant runtime hot-reload.
+pub fn relay_mode_from_policy(
+    policy: &IrohRelayPolicy,
+    local_endpoint_id: EndpointId,
+) -> SignalingResult<RelayMode> {
+    match policy {
+        IrohRelayPolicy::Disabled => Ok(RelayMode::Custom(RelayMap::empty())),
+        IrohRelayPolicy::CustomOnly { relays } => {
+            let mut configs = Vec::new();
+            for relay in relays.iter().filter(|r| r.enabled) {
+                configs.push(build_relay_config(relay, local_endpoint_id)?);
             }
-            if urls.is_empty() {
-                Ok(RelayMode::Disabled)
+            if configs.is_empty() {
+                Ok(RelayMode::Custom(RelayMap::empty()))
             } else {
-                Ok(RelayMode::custom(urls))
+                Ok(RelayMode::Custom(RelayMap::from_iter(configs)))
             }
         }
         IrohRelayPolicy::DefaultPlusCustom { relays } => {
             let map = RelayMode::Default.relay_map();
             for relay in relays.iter().filter(|r| r.enabled) {
-                let parsed = RelayUrl::from_str(&relay.url).map_err(|e| {
-                    SignalingError::Iroh(format!("invalid relay url '{}': {e}", relay.url))
-                })?;
-                map.insert(parsed.clone(), RelayConfig::from(parsed).into());
+                let cfg = build_relay_config(relay, local_endpoint_id)?;
+                map.insert(cfg.url.clone(), Arc::new(cfg));
             }
             Ok(RelayMode::Custom(map))
         }
@@ -73,22 +226,35 @@ pub async fn build_iroh_endpoint(
     alpns.push(CONTROL_ALPN.to_vec());
     alpns.extend(extra_alpns);
 
-    let relay_mode = relay_mode_from_policy(&profile.iroh_relay_policy)?;
+    let secret_key = SecretKey::from_bytes(&secret_key_bytes);
+    let local_id = secret_key.public();
+    let relay_mode = relay_mode_from_policy(&profile.iroh_relay_policy, local_id)?;
+    let mut transport_builder = QuicTransportConfig::builder();
+    if let Ok(idle) = Duration::from_secs(60).try_into() {
+        transport_builder = transport_builder.max_idle_timeout(Some(idle));
+    }
     let mut builder = Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::from_bytes(&secret_key_bytes))
+        .secret_key(secret_key)
         .alpns(alpns)
-        .relay_mode(relay_mode);
+        .relay_mode(relay_mode)
+        .transport_config(transport_builder.build());
 
     if profile.discovery.enable_mdns {
         builder = builder.address_lookup(MdnsAddressLookup::builder().service_name("scytale-v1"));
     }
     if profile.discovery.enable_public_dns_lookup {
-        builder = builder.address_lookup(DnsAddressLookup::n0_dns());
+        // Mirror presets::N0: publish via Pkarr HTTPS, resolve via HTTPS Pkarr + DNS
+        builder = builder
+            .address_lookup(PkarrPublisher::n0_dns())
+            .address_lookup(PkarrResolver::n0_dns())
+            .address_lookup(DnsAddressLookup::n0_dns());
     }
     if let Some(pkarr_url) = &profile.discovery.custom_pkarr_url {
         let parsed = Url::parse(pkarr_url)
             .map_err(|e| SignalingError::Iroh(format!("invalid pkarr url: {e}")))?;
-        builder = builder.address_lookup(PkarrPublisher::builder(parsed));
+        builder = builder
+            .address_lookup(PkarrPublisher::builder(parsed.clone()))
+            .address_lookup(PkarrResolver::builder(parsed));
     }
 
     builder
@@ -97,27 +263,153 @@ pub async fn build_iroh_endpoint(
         .map_err(|e| SignalingError::Iroh(format!("failed to bind iroh endpoint: {e}")))
 }
 
-/// Hot-reloads custom Iroh relays onto a running endpoint without recreating the process.
+/// Hot-reloads Iroh relays (including auth token / QAD changes) AND discovery services
+/// onto a running endpoint without recreating the process.
+pub async fn hot_reload_network_profile(
+    endpoint: &Endpoint,
+    secret_key_bytes: [u8; 32],
+    previous: &NetworkProfile,
+    next: &NetworkProfile,
+) -> SignalingResult<()> {
+    next.validate()?;
+    let local_id = endpoint.id();
+    let prev_map = relay_mode_from_policy(&previous.iroh_relay_policy, local_id)?.relay_map();
+    let next_map = relay_mode_from_policy(&next.iroh_relay_policy, local_id)?.relay_map();
+
+    // Remove relays that disappeared OR whose config (auth token / QAD port) changed
+    // so Iroh resets any prior auth-denied backoff loop immediately.
+    for url in prev_map.urls::<Vec<_>>() {
+        let prev_cfg = prev_map.get(&url);
+        let next_cfg = next_map.get(&url);
+        if next_cfg.is_none() || prev_cfg != next_cfg {
+            endpoint.remove_relay(&url).await;
+        }
+    }
+    for url in next_map.urls::<Vec<_>>() {
+        if let Some(next_cfg) = next_map.get(&url) {
+            let prev_cfg = prev_map.get(&url);
+            if prev_cfg.as_ref() != Some(&next_cfg) {
+                endpoint.insert_relay(url.clone(), next_cfg).await;
+            }
+        }
+    }
+
+    if previous.discovery != next.discovery {
+        apply_live_discovery(endpoint, secret_key_bytes, &next.discovery)?;
+    }
+
+    endpoint.network_change().await;
+    info!(
+        "hot-reloaded network profile '{}' (relays={}, mdns={}, public_dns={})",
+        next.name,
+        next_map.len(),
+        next.discovery.enable_mdns,
+        next.discovery.enable_public_dns_lookup
+    );
+    Ok(())
+}
+
+/// Replaces the running endpoint's dynamic `AddressLookupServices` live without restarting.
+fn apply_live_discovery(
+    endpoint: &Endpoint,
+    secret_key_bytes: [u8; 32],
+    discovery: &DiscoveryConfig,
+) -> SignalingResult<()> {
+    let services = endpoint
+        .address_lookup()
+        .map_err(|e| SignalingError::Iroh(format!("address_lookup unavailable: {e}")))?;
+    services.clear();
+
+    let secret_key = SecretKey::from_bytes(&secret_key_bytes);
+    let tls_cfg = endpoint.tls_config().clone();
+
+    if discovery.enable_mdns {
+        match MdnsAddressLookup::builder()
+            .service_name("scytale-v1")
+            .build(endpoint.id())
+        {
+            Ok(mdns) => services.add(mdns),
+            Err(e) => warn!("failed to hot-add mDNS discovery: {e}"),
+        }
+    }
+    if discovery.enable_public_dns_lookup {
+        services.add(PkarrPublisher::n0_dns().build(secret_key.clone(), tls_cfg.clone()));
+        services.add(PkarrResolver::n0_dns().build(tls_cfg.clone()));
+        services.add(DnsAddressLookup::n0_dns().build());
+    }
+    if let Some(pkarr_url) = &discovery.custom_pkarr_url {
+        let parsed = Url::parse(pkarr_url)
+            .map_err(|e| SignalingError::Iroh(format!("invalid pkarr url: {e}")))?;
+        services.add(PkarrPublisher::builder(parsed.clone()).build(secret_key, tls_cfg.clone()));
+        services.add(PkarrResolver::builder(parsed).build(tls_cfg));
+    }
+    Ok(())
+}
+
+/// Backwards-compatible helper for hot-reloading only the Iroh relay policy.
 pub async fn hot_reload_iroh_relays(
     endpoint: &Endpoint,
     previous: &IrohRelayPolicy,
     next: &IrohRelayPolicy,
 ) -> SignalingResult<()> {
-    let prev_map = relay_mode_from_policy(previous)?.relay_map();
-    let next_map = relay_mode_from_policy(next)?.relay_map();
+    let local_id = endpoint.id();
+    let prev_map = relay_mode_from_policy(previous, local_id)?.relay_map();
+    let next_map = relay_mode_from_policy(next, local_id)?.relay_map();
 
     for url in prev_map.urls::<Vec<_>>() {
-        if next_map.get(&url).is_none() {
+        let prev_cfg = prev_map.get(&url);
+        let next_cfg = next_map.get(&url);
+        if next_cfg.is_none() || prev_cfg != next_cfg {
             endpoint.remove_relay(&url).await;
         }
     }
     for url in next_map.urls::<Vec<_>>() {
-        if let Some(cfg) = next_map.get(&url) {
-            endpoint.insert_relay(url.clone(), cfg).await;
+        if let Some(next_cfg) = next_map.get(&url) {
+            let prev_cfg = prev_map.get(&url);
+            if prev_cfg.as_ref() != Some(&next_cfg) {
+                endpoint.insert_relay(url.clone(), next_cfg).await;
+            }
         }
     }
     endpoint.network_change().await;
     Ok(())
+}
+
+/// Returns the current live connection & authentication status for every home relay on `endpoint`.
+pub fn snapshot_relay_statuses(endpoint: &Endpoint) -> Vec<RelayConnectionStatus> {
+    endpoint
+        .home_relay_status()
+        .get()
+        .into_iter()
+        .map(|s| RelayConnectionStatus {
+            url: s.url().to_string(),
+            connected: s.is_connected(),
+            auth_denied_reason: s.auth_denied_reason().map(ToOwned::to_owned),
+            protocol_incompatible: s.is_protocol_incompatible(),
+            last_error: s.last_error().map(|e| format!("{e:#}")),
+        })
+        .collect()
+}
+
+/// Builds a WebSocket upgrade `Request` for a signaling relay with any user-configured HTTP headers.
+pub fn build_ws_client_request(
+    url_str: &str,
+    headers: &[HttpHeaderEntry],
+) -> SignalingResult<tokio_tungstenite::tungstenite::http::Request<()>> {
+    let mut req = url_str
+        .trim()
+        .into_client_request()
+        .map_err(|e| SignalingError::Relay(format!("invalid WebSocket URL '{url_str}': {e}")))?;
+    for hdr in headers {
+        let name = HeaderName::from_bytes(hdr.name.trim().as_bytes()).map_err(|e| {
+            SignalingError::Relay(format!("invalid header name '{}': {e}", hdr.name))
+        })?;
+        let val = HeaderValue::from_str(hdr.value.trim()).map_err(|e| {
+            SignalingError::Relay(format!("invalid header value for '{}': {e}", hdr.name))
+        })?;
+        req.headers_mut().insert(name, val);
+    }
+    Ok(req)
 }
 
 /// Sends one length-prefixed `WireEnvelope` over a fresh bidirectional QUIC control stream.
@@ -204,6 +496,19 @@ pub async fn probe_endpoint_url(
     kind: Option<SignalingBackendKind>,
     timeout: Duration,
 ) -> EndpointProbeResult {
+    probe_endpoint_url_with_options(url_str, kind, None, None, &[], None, timeout).await
+}
+
+/// Live reachability, key-format, and header-aware probe for Iroh relays & WebSocket endpoints.
+pub async fn probe_endpoint_url_with_options(
+    url_str: &str,
+    kind: Option<SignalingBackendKind>,
+    auth_mode: Option<RelayAuthMode>,
+    auth_secret: Option<&str>,
+    custom_headers: &[HttpHeaderEntry],
+    local_endpoint_id: Option<EndpointId>,
+    timeout: Duration,
+) -> EndpointProbeResult {
     let parsed = match Url::parse(url_str.trim()) {
         Ok(u) => u,
         Err(e) => {
@@ -215,6 +520,29 @@ pub async fn probe_endpoint_url(
             };
         }
     };
+
+    // Validate Iroh Services API key format early so users see instant feedback
+    if auth_mode == Some(RelayAuthMode::IrohServicesApiKey) {
+        let ep_id = local_endpoint_id.unwrap_or_else(|| SecretKey::from_bytes(&[1u8; 32]).public());
+        let secret = auth_secret.unwrap_or("");
+        if let Err(e) = mint_iroh_services_relay_token(secret, ep_id) {
+            return EndpointProbeResult {
+                url: url_str.to_string(),
+                reachable: false,
+                rtt_ms: None,
+                detail: e.to_string(),
+            };
+        }
+    } else if auth_mode == Some(RelayAuthMode::BearerToken)
+        && auth_secret.map(str::trim).unwrap_or("").is_empty()
+    {
+        return EndpointProbeResult {
+            url: url_str.to_string(),
+            reachable: false,
+            rtt_ms: None,
+            detail: "Bearer token is empty".into(),
+        };
+    }
 
     let Some(host) = parsed.host_str() else {
         return EndpointProbeResult {
@@ -234,8 +562,18 @@ pub async fn probe_endpoint_url(
     ) && (parsed.scheme() == "ws" || parsed.scheme() == "wss")
     {
         install_rustls_ring_provider();
-        match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(url_str.trim())).await
-        {
+        let req = match build_ws_client_request(url_str, custom_headers) {
+            Ok(r) => r,
+            Err(e) => {
+                return EndpointProbeResult {
+                    url: url_str.to_string(),
+                    reachable: false,
+                    rtt_ms: None,
+                    detail: e.to_string(),
+                };
+            }
+        };
+        match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(req)).await {
             Ok(Ok((mut ws, _resp))) => {
                 let rtt = start.elapsed().as_millis() as u32;
                 let _ = ws.close(None).await;
@@ -266,12 +604,19 @@ pub async fn probe_endpoint_url(
     }
 
     match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
-        Ok(Ok(_stream)) => EndpointProbeResult {
-            url: url_str.to_string(),
-            reachable: true,
-            rtt_ms: Some(start.elapsed().as_millis() as u32),
-            detail: format!("TCP connect to {addr} OK"),
-        },
+        Ok(Ok(_stream)) => {
+            let suffix = match auth_mode {
+                Some(RelayAuthMode::IrohServicesApiKey) => " · Iroh API key valid",
+                Some(RelayAuthMode::BearerToken) => " · Bearer token configured",
+                _ => "",
+            };
+            EndpointProbeResult {
+                url: url_str.to_string(),
+                reachable: true,
+                rtt_ms: Some(start.elapsed().as_millis() as u32),
+                detail: format!("TCP connect to {addr} OK{suffix}"),
+            }
+        }
         Ok(Err(e)) => EndpointProbeResult {
             url: url_str.to_string(),
             reachable: false,

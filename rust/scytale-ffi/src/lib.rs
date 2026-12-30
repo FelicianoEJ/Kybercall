@@ -8,14 +8,15 @@ use std::sync::{Arc, Once};
 
 use scytale_core::{
     CallNetworkMetrics, CallPhase, CallStateSnapshot, CoreError, CoreEventSink, IncomingCallOffer,
-    ScytaleCore,
+    LogLevel, LogRecord, ScytaleCore, init_tracing_bridge, set_global_log_level,
 };
 use scytale_crypto::MediaTrackKind;
 use scytale_media::DecryptedMediaFrame;
-use scytale_signaling::EndpointProbeResult;
+use scytale_signaling::{EndpointProbeResult, RelayConnectionStatus};
 use scytale_storage::{
-    CallLogRecord, ContactRecord, DiscoveryConfig, IrohRelayPolicy, NetworkProfile, RelayServer,
-    SignalingBackendKind, SignalingEndpoint, TrustState,
+    CallLogRecord, ChatAttachmentRecord, ChatDeliveryState, ChatMessageRecord, ChatThreadSummary,
+    ContactRecord, DiscoveryConfig, HttpHeaderEntry, IrohRelayPolicy, NetworkProfile,
+    RelayAuthMode, RelayServer, SignalingBackendKind, SignalingEndpoint, TrustState,
 };
 use tokio::runtime::Runtime;
 use zeroize::Zeroize;
@@ -24,8 +25,38 @@ uniffi::setup_scaffolding!();
 
 static INIT_LOGGING: Once = Once::new();
 
+#[cfg(target_os = "android")]
+static INIT_ANDROID_JNI_CONTEXT: Once = Once::new();
+
+/// Registers the Android `JavaVM` and permanent `ApplicationContext` global reference with
+/// `iroh::dns::install_android_jni_context` so Iroh's `n0-dns-resolver` can query Android's
+/// active Wi-Fi and cellular (`ConnectivityManager` / DNS64) system DNS servers.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_scytale_app_bridge_ScytaleAndroidJni_nativeInitContext<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    app_context: jni::objects::JObject<'local>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        INIT_ANDROID_JNI_CONTEXT.call_once(|| {
+            if let (Ok(vm), Ok(global_ctx)) = (env.get_java_vm(), env.new_global_ref(&app_context))
+            {
+                let vm_ptr = vm.get_raw().cast::<std::ffi::c_void>();
+                let ctx_ptr = global_ctx.into_raw().cast::<std::ffi::c_void>();
+                unsafe {
+                    scytale_signaling::install_android_jni_context(vm_ptr, ctx_ptr);
+                }
+            }
+        });
+        Ok(())
+    });
+    let _ = outcome.into_outcome();
+}
+
 fn init_platform_logging() {
     INIT_LOGGING.call_once(|| {
+        init_tracing_bridge();
         #[cfg(target_os = "android")]
         {
             android_logger::init_once(
@@ -170,11 +201,41 @@ impl From<FfiSignalingBackendKind> for SignalingBackendKind {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRelayAuthMode {
+    None,
+    IrohServicesApiKey,
+    BearerToken,
+}
+
+impl From<RelayAuthMode> for FfiRelayAuthMode {
+    fn from(v: RelayAuthMode) -> Self {
+        match v {
+            RelayAuthMode::None => Self::None,
+            RelayAuthMode::IrohServicesApiKey => Self::IrohServicesApiKey,
+            RelayAuthMode::BearerToken => Self::BearerToken,
+        }
+    }
+}
+
+impl From<FfiRelayAuthMode> for RelayAuthMode {
+    fn from(v: FfiRelayAuthMode) -> Self {
+        match v {
+            FfiRelayAuthMode::None => Self::None,
+            FfiRelayAuthMode::IrohServicesApiKey => Self::IrohServicesApiKey,
+            FfiRelayAuthMode::BearerToken => Self::BearerToken,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiRelayServer {
     pub url: String,
     pub name: String,
     pub enabled: bool,
+    pub auth_mode: FfiRelayAuthMode,
+    pub auth_secret: Option<String>,
+    pub quic_port: Option<u16>,
 }
 
 impl From<RelayServer> for FfiRelayServer {
@@ -183,6 +244,9 @@ impl From<RelayServer> for FfiRelayServer {
             url: v.url,
             name: v.name,
             enabled: v.enabled,
+            auth_mode: v.auth_mode.into(),
+            auth_secret: v.auth_secret,
+            quic_port: v.quic_port,
         }
     }
 }
@@ -193,6 +257,9 @@ impl From<FfiRelayServer> for RelayServer {
             url: v.url,
             name: v.name,
             enabled: v.enabled,
+            auth_mode: v.auth_mode.into(),
+            auth_secret: v.auth_secret,
+            quic_port: v.quic_port,
         }
     }
 }
@@ -260,12 +327,37 @@ impl From<FfiDiscoveryConfig> for DiscoveryConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiHttpHeaderEntry {
+    pub name: String,
+    pub value: String,
+}
+
+impl From<HttpHeaderEntry> for FfiHttpHeaderEntry {
+    fn from(v: HttpHeaderEntry) -> Self {
+        Self {
+            name: v.name,
+            value: v.value,
+        }
+    }
+}
+
+impl From<FfiHttpHeaderEntry> for HttpHeaderEntry {
+    fn from(v: FfiHttpHeaderEntry) -> Self {
+        Self {
+            name: v.name,
+            value: v.value,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiSignalingEndpoint {
     pub id: String,
     pub kind: FfiSignalingBackendKind,
     pub url: String,
     pub label: String,
     pub enabled: bool,
+    pub custom_headers: Vec<FfiHttpHeaderEntry>,
 }
 
 impl From<SignalingEndpoint> for FfiSignalingEndpoint {
@@ -276,6 +368,7 @@ impl From<SignalingEndpoint> for FfiSignalingEndpoint {
             url: v.url,
             label: v.label,
             enabled: v.enabled,
+            custom_headers: v.custom_headers.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -288,6 +381,7 @@ impl From<FfiSignalingEndpoint> for SignalingEndpoint {
             url: v.url,
             label: v.label,
             enabled: v.enabled,
+            custom_headers: v.custom_headers.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -335,6 +429,27 @@ impl From<FfiNetworkProfile> for NetworkProfile {
 pub struct FfiNetworkProfileEntry {
     pub profile: FfiNetworkProfile,
     pub is_active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRelayStatus {
+    pub url: String,
+    pub connected: bool,
+    pub auth_denied_reason: Option<String>,
+    pub protocol_incompatible: bool,
+    pub last_error: Option<String>,
+}
+
+impl From<RelayConnectionStatus> for FfiRelayStatus {
+    fn from(v: RelayConnectionStatus) -> Self {
+        Self {
+            url: v.url,
+            connected: v.connected,
+            auth_denied_reason: v.auth_denied_reason,
+            protocol_incompatible: v.protocol_incompatible,
+            last_error: v.last_error,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -514,6 +629,151 @@ impl From<CallNetworkMetrics> for FfiCallNetworkMetrics {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiLogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl From<LogLevel> for FfiLogLevel {
+    fn from(v: LogLevel) -> Self {
+        match v {
+            LogLevel::Off => Self::Off,
+            LogLevel::Error => Self::Error,
+            LogLevel::Warn => Self::Warn,
+            LogLevel::Info => Self::Info,
+            LogLevel::Debug => Self::Debug,
+            LogLevel::Trace => Self::Trace,
+        }
+    }
+}
+
+impl From<FfiLogLevel> for LogLevel {
+    fn from(v: FfiLogLevel) -> Self {
+        match v {
+            FfiLogLevel::Off => Self::Off,
+            FfiLogLevel::Error => Self::Error,
+            FfiLogLevel::Warn => Self::Warn,
+            FfiLogLevel::Info => Self::Info,
+            FfiLogLevel::Debug => Self::Debug,
+            FfiLogLevel::Trace => Self::Trace,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLogRecord {
+    pub timestamp_ms: i64,
+    pub level: FfiLogLevel,
+    pub target: String,
+    pub message: String,
+}
+
+impl From<LogRecord> for FfiLogRecord {
+    fn from(r: LogRecord) -> Self {
+        Self {
+            timestamp_ms: r.timestamp_ms,
+            level: r.level.into(),
+            target: r.target,
+            message: r.message,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiChatDeliveryState {
+    Sending,
+    Sent,
+    Delivered,
+    Failed,
+}
+
+impl From<ChatDeliveryState> for FfiChatDeliveryState {
+    fn from(v: ChatDeliveryState) -> Self {
+        match v {
+            ChatDeliveryState::Sending => Self::Sending,
+            ChatDeliveryState::Sent => Self::Sent,
+            ChatDeliveryState::Delivered => Self::Delivered,
+            ChatDeliveryState::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiChatMessage {
+    pub message_id: String,
+    pub peer_id: String,
+    pub outgoing: bool,
+    pub text_utf8: String,
+    pub sent_at_ms: i64,
+    pub delivery_state: FfiChatDeliveryState,
+    pub read_at_ms: Option<i64>,
+    pub attachment_name: Option<String>,
+    pub attachment_mime: Option<String>,
+    pub attachment_size: Option<u64>,
+}
+
+impl From<ChatMessageRecord> for FfiChatMessage {
+    fn from(m: ChatMessageRecord) -> Self {
+        Self {
+            message_id: m.message_id,
+            peer_id: m.peer_id,
+            outgoing: m.outgoing,
+            text_utf8: m.text_utf8,
+            sent_at_ms: m.sent_at_ms,
+            delivery_state: m.delivery_state.into(),
+            read_at_ms: m.read_at_ms,
+            attachment_name: m.attachment_name,
+            attachment_mime: m.attachment_mime,
+            attachment_size: m.attachment_size,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiChatAttachment {
+    pub message_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub data: Vec<u8>,
+}
+
+impl From<ChatAttachmentRecord> for FfiChatAttachment {
+    fn from(a: ChatAttachmentRecord) -> Self {
+        Self {
+            message_id: a.message_id,
+            file_name: a.file_name,
+            mime_type: a.mime_type,
+            size_bytes: a.size_bytes,
+            data: a.data,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiChatThreadSummary {
+    pub peer_id: String,
+    pub last_message: String,
+    pub last_message_at_ms: i64,
+    pub unread_count: u32,
+}
+
+impl From<ChatThreadSummary> for FfiChatThreadSummary {
+    fn from(s: ChatThreadSummary) -> Self {
+        Self {
+            peer_id: s.peer_id,
+            last_message: s.last_message,
+            last_message_at_ms: s.last_message_at_ms,
+            unread_count: s.unread_count,
+        }
+    }
+}
+
 /// Callback trait implemented in Kotlin (or Swift) to receive real-time events from Rust.
 #[uniffi::export(callback_interface)]
 pub trait ScytaleEventListener: Send + Sync {
@@ -522,6 +782,14 @@ pub trait ScytaleEventListener: Send + Sync {
     fn on_identity_key_changed(&self, peer_id: String, new_safety_number_formatted: String);
     fn on_decrypted_media_frame(&self, frame: FfiDecryptedMediaFrame);
     fn on_network_metrics(&self, metrics: FfiCallNetworkMetrics);
+    fn on_chat_message_received(&self, message: FfiChatMessage);
+    fn on_chat_delivery_updated(
+        &self,
+        peer_id: String,
+        message_id: String,
+        state: FfiChatDeliveryState,
+    );
+    fn on_log_record(&self, record: FfiLogRecord);
 }
 
 struct ListenerBridge {
@@ -555,11 +823,34 @@ impl CoreEventSink for ListenerBridge {
     fn on_network_metrics(&self, metrics: CallNetworkMetrics) {
         self.inner.on_network_metrics(metrics.into());
     }
+
+    fn on_chat_message_received(&self, message: ChatMessageRecord) {
+        self.inner.on_chat_message_received(message.into());
+    }
+
+    fn on_chat_delivery_updated(
+        &self,
+        peer_id: String,
+        message_id: String,
+        state: ChatDeliveryState,
+    ) {
+        self.inner
+            .on_chat_delivery_updated(peer_id, message_id, state.into());
+    }
+
+    fn on_log_record(&self, record: LogRecord) {
+        self.inner.on_log_record(record.into());
+    }
 }
 
 #[uniffi::export]
 pub fn scytale_version() -> String {
     scytale_core::core_version().to_string()
+}
+
+#[uniffi::export]
+pub fn set_rust_log_level(level: FfiLogLevel) {
+    set_global_log_level(level.into());
 }
 
 #[uniffi::export]
@@ -730,6 +1021,14 @@ impl ScytaleEngine {
         self.core.get_active_network_profile().into()
     }
 
+    pub fn list_relay_statuses(&self) -> Vec<FfiRelayStatus> {
+        self.core
+            .list_relay_statuses()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
     pub async fn save_and_apply_network_profile(
         &self,
         profile: FfiNetworkProfile,
@@ -783,6 +1082,16 @@ impl ScytaleEngine {
         Ok(self.core.export_network_profile_uri(&profile_id)?)
     }
 
+    pub fn export_network_profile_uri_with_options(
+        &self,
+        profile_id: String,
+        include_secrets: bool,
+    ) -> Result<String, ScytaleFfiError> {
+        Ok(self
+            .core
+            .export_network_profile_uri_with_options(&profile_id, include_secrets)?)
+    }
+
     pub async fn probe_endpoint(
         &self,
         url: String,
@@ -793,6 +1102,43 @@ impl ScytaleEngine {
         match self
             .rt
             .spawn(async move { core.probe_endpoint(&url, native_kind).await })
+            .await
+        {
+            Ok(res) => res.into(),
+            Err(e) => FfiEndpointProbeResult {
+                url: String::new(),
+                reachable: false,
+                rtt_ms: None,
+                detail: format!("probe task failed: {e}"),
+            },
+        }
+    }
+
+    pub async fn probe_endpoint_with_options(
+        &self,
+        url: String,
+        kind: Option<FfiSignalingBackendKind>,
+        auth_mode: Option<FfiRelayAuthMode>,
+        auth_secret: Option<String>,
+        custom_headers: Vec<FfiHttpHeaderEntry>,
+    ) -> FfiEndpointProbeResult {
+        let core = Arc::clone(&self.core);
+        let native_kind = kind.map(Into::into);
+        let native_auth = auth_mode.map(Into::into);
+        let native_headers: Vec<HttpHeaderEntry> =
+            custom_headers.into_iter().map(Into::into).collect();
+        match self
+            .rt
+            .spawn(async move {
+                core.probe_endpoint_with_options(
+                    &url,
+                    native_kind,
+                    native_auth,
+                    auth_secret.as_deref(),
+                    &native_headers,
+                )
+                .await
+            })
             .await
         {
             Ok(res) => res.into(),
@@ -869,10 +1215,12 @@ impl ScytaleEngine {
     }
 
     pub fn set_audio_muted(&self, muted: bool) {
+        let _enter = self.rt.enter();
         self.core.set_audio_muted(muted);
     }
 
     pub fn set_video_enabled(&self, enabled: bool) {
+        let _enter = self.rt.enter();
         self.core.set_video_enabled(enabled);
     }
 
@@ -910,6 +1258,93 @@ impl ScytaleEngine {
 
     pub fn current_metrics(&self) -> Option<FfiCallNetworkMetrics> {
         self.core.current_metrics().map(Into::into)
+    }
+
+    pub async fn send_chat_message(
+        &self,
+        peer_id: String,
+        text_utf8: String,
+    ) -> Result<FfiChatMessage, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let msg = self
+            .rt
+            .spawn(async move { core.send_chat_message(&peer_id, &text_utf8).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(msg.into())
+    }
+
+    pub async fn send_chat_attachment(
+        &self,
+        peer_id: String,
+        caption_utf8: String,
+        file_name: String,
+        mime_type: String,
+        data: Vec<u8>,
+    ) -> Result<FfiChatMessage, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let msg = self
+            .rt
+            .spawn(async move {
+                core.send_chat_attachment(&peer_id, &caption_utf8, &file_name, &mime_type, data)
+                    .await
+            })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(msg.into())
+    }
+
+    pub fn get_chat_attachment(
+        &self,
+        message_id: String,
+    ) -> Result<Option<FfiChatAttachment>, ScytaleFfiError> {
+        Ok(self.core.get_chat_attachment(&message_id)?.map(Into::into))
+    }
+
+    pub async fn retry_chat_message(
+        &self,
+        message_id: String,
+    ) -> Result<FfiChatMessage, ScytaleFfiError> {
+        let core = Arc::clone(&self.core);
+        let msg = self
+            .rt
+            .spawn(async move { core.retry_chat_message(&message_id).await })
+            .await
+            .map_err(|e| ScytaleFfiError::Internal {
+                reason: e.to_string(),
+            })??;
+        Ok(msg.into())
+    }
+
+    pub fn list_chat_messages(
+        &self,
+        peer_id: String,
+        limit: u32,
+    ) -> Result<Vec<FfiChatMessage>, ScytaleFfiError> {
+        Ok(self
+            .core
+            .list_chat_messages(&peer_id, limit as usize)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn list_chat_summaries(&self) -> Result<Vec<FfiChatThreadSummary>, ScytaleFfiError> {
+        Ok(self
+            .core
+            .list_chat_summaries()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn mark_chat_read(&self, peer_id: String) -> Result<(), ScytaleFfiError> {
+        self.core.mark_chat_read(&peer_id)?;
+        Ok(())
     }
 
     pub async fn shutdown(&self) {

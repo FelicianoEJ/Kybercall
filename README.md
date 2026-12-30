@@ -30,6 +30,7 @@ cd .. && ./scripts/verify-16kb-alignment.sh
 
 ## Documentation
 
+- [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) — Complete architecture guide with Mermaid diagrams & flowcharts covering session setup, 3-layer encryption, Iroh relays & NAT hole-punching, and every network connection option.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — Three-layer cryptographic design, channel binding, wire framing, and serverless prekey lifecycle.
 - [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) — Threat mitigations, CVE-2026-113380 teardown hardening, and explicit P2P trade-offs.
 

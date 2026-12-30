@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -18,8 +19,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -32,12 +31,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import org.scytale.app.ui.theme.ScytaleCyan
-import org.scytale.app.ui.theme.ScytaleEmerald
 import uniffi.scytale_ffi.FfiLocalIdentity
 
 @Composable
@@ -54,7 +50,7 @@ fun OnboardingScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .systemBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -67,7 +63,7 @@ fun OnboardingScreen(
             Icon(
                 imageVector = Icons.Default.Security,
                 contentDescription = null,
-                tint = ScytaleEmerald,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(40.dp)
             )
             Column {
@@ -79,7 +75,7 @@ fun OnboardingScreen(
                 Text(
                     text = "Serverless P2P Voice & Video · Signal PQXDH",
                     style = MaterialTheme.typography.labelMedium,
-                    color = ScytaleEmerald
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
         }
@@ -103,25 +99,26 @@ fun OnboardingScreen(
         )
 
         if (localIdentity != null) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+            org.scytale.app.ui.theme.ScytaleGlassCard(
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = "YOUR LOCAL CRYPTOGRAPHIC PEER ID",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ScytaleCyan
-                )
-                Text(
-                    text = localIdentity.peerId.take(44) + "…",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "YOUR LOCAL CRYPTOGRAPHIC PEER ID",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = localIdentity.peerId.take(44) + "…",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
         }
 
@@ -133,9 +130,9 @@ fun OnboardingScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(16.dp)
+        org.scytale.app.ui.theme.ScytaleGlassCard(
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
         ) {
             Row(
                 modifier = Modifier
@@ -181,9 +178,9 @@ private fun InfoPillCard(
     title: String,
     body: String,
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(16.dp)
+    org.scytale.app.ui.theme.ScytaleGlassCard(
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
@@ -195,7 +192,7 @@ private fun InfoPillCard(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = ScytaleEmerald,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(22.dp)
             )
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
