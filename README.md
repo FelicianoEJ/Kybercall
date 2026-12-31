@@ -99,6 +99,23 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 
 ---
 
+## Installing & Verifying APKs
+
+Pre-built, 16 KB page-aligned Android APKs (`arm64-v8a` for phones/tablets and `x86_64` for emulators/Chromebooks) are published on **[GitHub Releases](https://github.com/FelicianoEJ/Kybercall/releases)**.
+
+- **Automatic updates without Google Play:** You can track and auto-update Kybercall straight from GitHub Releases using **[Obtainium](https://obtainium.imranr.dev/)** by adding `https://github.com/FelicianoEJ/Kybercall`.
+- **Verify integrity before installing:** Every automated GitHub Release includes `SHA256SUMS.txt` alongside the APKs:
+
+```bash
+# 1. Verify file checksum against the release's SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# 2. Inspect the Android APK signing certificate fingerprint
+apksigner verify --print-certs --verbose kybercall-*-arm64-v8a.apk
+```
+
+---
+
 ## Documentation, Policies & Community
 
 | Document | Purpose |
@@ -107,10 +124,12 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Cryptographic design, channel binding, ALPN framing (`/kybercall/ctrl/1`, `moq-lite-07`, `/kybercall/file/1`), and serverless prekey lifecycle |
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Security guarantees, CVE-2026-113380 teardown hardening, EXIF/cache hygiene, and explicit P2P trade-offs |
 | [VALUES.md](VALUES.md) | Our non-negotiable privacy, security, user-sovereignty, and zero-backdoor principles |
-| [PRIVACY_POLICY.md](PRIVACY_POLICY.md) | Zero-collection privacy policy, local encrypted storage, permissions, and relay trade-offs |
-| [TERMS_OF_USE.md](TERMS_OF_USE.md) | Open-source usage terms, no-911 emergency call notice, and serverless custody disclaimers |
+| [PRIVACY_POLICY.md](PRIVACY_POLICY.md) | Zero-collection privacy policy, local encrypted storage, permissions, and relay trade-offs (also embedded offline inside the app) |
+| [TERMS_OF_USE.md](TERMS_OF_USE.md) | Open-source usage terms, no-911 emergency call notice, and serverless custody disclaimers (also embedded offline inside the app) |
 | [SECURITY.md](SECURITY.md) | Private vulnerability reporting, zero-backdoors pledge, and cryptographic audit scope |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to report bugs (with redacted logs), propose features, build locally, and open PRs |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards and reporting process (Contributor Covenant v2.1) |
+| [CHANGELOG.md](CHANGELOG.md) | Version-by-version release history |
 
 ---
 

@@ -6,10 +6,13 @@ on:
     paths-ignore:
       - "README.md"
       - "CONTRIBUTING.md"
+      - "CHANGELOG.md"
+      - "CODE_OF_CONDUCT.md"
       - "docs/**"
       - "LICENSE"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/PULL_REQUEST_TEMPLATE.md"
+      - ".github/dependabot.yml"
   pull_request:
     branches: ["main"]
   workflow_dispatch:
