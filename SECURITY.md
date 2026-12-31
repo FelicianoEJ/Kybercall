@@ -15,6 +15,15 @@ Kybercall has a **strict, zero-tolerance policy against backdoors, key escrow, m
 
 ---
 
+## Official Release APK Signing Certificate
+
+All official release APKs published from `FelicianoEJ/Kybercall` are signed with the dedicated **Kybercall Code Signing** RSA-4096 certificate (valid through **December 25, 2046**). Verify any downloaded APK before installing with `apksigner verify --print-certs --verbose <file>.apk`:
+
+- **SHA-256 (`apksigner`)**: `d47dae4c5949e4cf1bb283494af54b9efa1441ff921709bb4b36a238659d743b`
+- **SHA-256 (`keytool`)**: `D4:7D:AE:4C:59:49:E4:CF:1B:B2:83:49:4A:F5:4B:9E:FA:14:41:FF:92:17:09:BB:4B:36:A2:38:65:9D:74:3B`
+
+---
+
 ## Reporting a Vulnerability Privately
 
 **Please DO NOT report security vulnerabilities in public GitHub issues, discussions, or pull requests.**

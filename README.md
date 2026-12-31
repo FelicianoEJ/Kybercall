@@ -110,9 +110,13 @@ Pre-built, 16 KB page-aligned Android APKs (`arm64-v8a` for phones/tablets and `
 # 1. Verify file checksum against the release's SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
-# 2. Inspect the Android APK signing certificate fingerprint
+# 2. Verify the Android APK signing certificate matches the official fingerprint below
 apksigner verify --print-certs --verbose kybercall-*-arm64-v8a.apk
 ```
+
+**Official Release APK Signing Certificate (SHA-256, valid through Dec 2046):**
+- `apksigner` hex: `d47dae4c5949e4cf1bb283494af54b9efa1441ff921709bb4b36a238659d743b`
+- `keytool` colon: `D4:7D:AE:4C:59:49:E4:CF:1B:B2:83:49:4A:F5:4B:9E:FA:14:41:FF:92:17:09:BB:4B:36:A2:38:65:9D:74:3B`
 
 ---
 
