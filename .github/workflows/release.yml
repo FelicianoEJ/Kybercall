@@ -1,0 +1,251 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v1.1.0; defaults to git describe/ref)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: "28.2.13676358"
+  BUILD_TOOLS_VERSION: "35.0.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-rust:
+    name: Gate — Rust Tests & Clippy
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve-tag.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: resolve-tag
+        run: |
+          if [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0-dev")"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Run Rust workspace tests & Clippy
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --workspace
+          cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+  build-apk:
+    name: Build Verified APK (${{ matrix.abi }})
+    needs: verify-rust
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - abi: arm64-v8a
+            rust_target: aarch64-linux-android
+            run_tests: true
+          - abi: x86_64
+            rust_target: x86_64-linux-android
+            run_tests: false
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            "$ANDROID_HOME/ndk" "$ANDROID_HOME/system-images" 2>/dev/null || true
+          df -h
+
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK 36, Build-Tools & NDK ${{ env.NDK_VERSION }}
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" \
+            "platforms;android-36" \
+            "build-tools;${BUILD_TOOLS_VERSION}" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable + ${{ matrix.rust_target }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Rust Android build (${{ matrix.abi }})
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: release-${{ matrix.abi }}
+
+      - name: Prepare optional release signing keystore
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.KYBERCALL_KEYSTORE_BASE64 }}
+          KEYSTORE_PW: ${{ secrets.KYBERCALL_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KYBERCALL_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.KYBERCALL_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PW" && -n "$KEY_ALIAS" && -n "$KEY_PW" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/kybercall-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "KYBERCALL_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Using release signing keystore from repository secrets."
+          else
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "No release keystore secrets set — building verified debug-signed APK with release Rust."
+          fi
+
+      - name: Build & verify ${{ matrix.abi }} APK
+        env:
+          KYBERCALL_KEYSTORE_PASSWORD: ${{ secrets.KYBERCALL_KEYSTORE_PASSWORD }}
+          KYBERCALL_KEY_ALIAS: ${{ secrets.KYBERCALL_KEY_ALIAS }}
+          KYBERCALL_KEY_PASSWORD: ${{ secrets.KYBERCALL_KEY_PASSWORD }}
+        run: |
+          chmod +x android/gradlew scripts/verify-16kb-alignment.sh
+          TAG="${{ needs.verify-rust.outputs.tag }}"
+          ABI="${{ matrix.abi }}"
+          MODE="${{ steps.signing.outputs.mode }}"
+
+          TASKS=""
+          if [[ "${{ matrix.run_tests }}" == "true" ]]; then
+            TASKS="testDebugUnitTest lintDebug"
+          fi
+          if [[ "$MODE" == "release" ]]; then
+            TASKS="${TASKS} assembleRelease"
+            APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          else
+            TASKS="${TASKS} assembleDebug"
+            APK_SRC="android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+
+          ./android/gradlew -p android ${TASKS} \
+            -Pkybercall.abis="${ABI}" \
+            -Pkybercall.rustRelease=true \
+            --max-workers=2
+
+          "$ANDROID_HOME/build-tools/${BUILD_TOOLS_VERSION}/apksigner" verify --verbose "$APK_SRC"
+          ./scripts/verify-16kb-alignment.sh android/app/src/main/jniLibs
+
+          mkdir -p dist
+          OUT_NAME="kybercall-${TAG}-${ABI}.apk"
+          cp "$APK_SRC" "dist/${OUT_NAME}"
+          (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
+          cat "dist/${OUT_NAME}.sha256"
+          ls -lh "dist/${OUT_NAME}"
+
+      - name: Clean temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/kybercall-release.jks"
+
+      - name: Upload ${{ matrix.abi }} release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.abi }}
+          path: dist/*
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [verify-rust, build-apk]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download built APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify-rust.outputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists — uploading verified APK & checksum assets..."
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            echo "Creating new GitHub Release ${TAG}..."
+            PRERELEASE_FLAG=""
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+            gh release create "$TAG" release-assets/* \
+              --title "Kybercall ${TAG}" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi

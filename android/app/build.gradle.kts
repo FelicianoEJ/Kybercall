@@ -8,6 +8,22 @@ val rustWorkspaceDir = rootProject.projectDir.resolve("../rust").canonicalFile
 val generatedUniffiDir = layout.buildDirectory.dir("generated/uniffi/kotlin")
 val jniLibsDir = projectDir.resolve("src/main/jniLibs")
 
+val abisList = ((findProperty("kybercall.abis") as String?) ?: "arm64-v8a,x86_64")
+    .split(",")
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+val isRustRelease = (findProperty("kybercall.rustRelease") as String?) == "true"
+
+val releaseKeystorePath = System.getenv("KYBERCALL_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val releaseKeystorePassword = System.getenv("KYBERCALL_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val releaseKeyAlias = System.getenv("KYBERCALL_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val releaseKeyPassword = System.getenv("KYBERCALL_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val hasReleaseSigning = releaseKeystorePath != null &&
+    file(releaseKeystorePath).exists() &&
+    releaseKeystorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+
 android {
     namespace = "net.felicianoej.kybercall"
     compileSdk = 36
@@ -23,8 +39,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // 64-bit Android only: arm64-v8a (phones/tablets) + x86_64 (emulators)
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // 64-bit Android only: arm64-v8a (phones/tablets) + x86_64 (emulators), filtered to active build ABIs
+            abiFilters += abisList
         }
     }
 
@@ -48,9 +64,26 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -72,12 +105,6 @@ android {
         lintConfig = file("lint.xml")
     }
 }
-
-val abisList = ((findProperty("kybercall.abis") as String?) ?: "arm64-v8a,x86_64")
-    .split(",")
-    .map { it.trim() }
-    .filter { it.isNotEmpty() }
-val isRustRelease = (findProperty("kybercall.rustRelease") as String?) == "true"
 
 fun abiToRustTriple(abi: String): String = when (abi) {
     "arm64-v8a" -> "aarch64-linux-android"
@@ -106,6 +133,10 @@ val buildRustAndroid by tasks.registering(Exec::class) {
 
     doFirst {
         jniLibsDir.mkdirs()
+        // Remove stale ABI folders not requested in this build so single-ABI APKs stay pure
+        jniLibsDir.listFiles()?.filter { it.isDirectory && it.name !in abisList }?.forEach {
+            it.deleteRecursively()
+        }
         if (System.getenv("ANDROID_NDK_HOME").isNullOrBlank()) {
             environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
         }

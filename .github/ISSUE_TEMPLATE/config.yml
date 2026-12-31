@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/FelicianoEJ/Kybercall/security/advisories/new
+    about: Privately report cryptographic, key-custody, or security vulnerabilities — please never file public issues for security bugs.
+  - name: How Kybercall Works & Troubleshooting
+    url: https://github.com/FelicianoEJ/Kybercall/blob/main/docs/HOW_IT_WORKS.md
+    about: Read the architecture guide, relay recipes, and developer log troubleshooting checklist before opening an issue.

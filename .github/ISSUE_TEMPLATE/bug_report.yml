@@ -1,0 +1,71 @@
+name: Bug Report
+description: Report a crash, connection failure, audio/video glitch, or unexpected behavior in Kybercall
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug!
+        **Security vulnerabilities must NOT be filed here** — please follow [SECURITY.md](../../blob/main/SECURITY.md) to report them privately.
+        **Privacy check:** Never paste raw Iroh Services API keys, Bearer tokens, private headers, or personal `kybercall://` ContactCards below.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+      placeholder: Example — Video feed froze after switching from Wi-Fi to 5G cellular...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps so we can reproduce the issue reliably.
+      value: |
+        1. Open Kybercall on Device A (...) and Device B (...)
+        2. Configure Network Profile (...)
+        3. Tap ...
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Kybercall Version / Commit
+      description: Example — v1.1.0 (versionCode 110) or commit SHA
+      placeholder: v1.1.0 (arm64-v8a)
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Android Device(s) & OS Version
+      placeholder: Example — Pixel 8 (Android 15) calling Galaxy S24 (Android 14)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network_setup
+    attributes:
+      label: Active Network Profile / Topology
+      options:
+        - Zero-Server (Same Wi-Fi / LAN)
+        - Custom Only Iroh Relay
+        - Default + Custom Iroh Relays
+        - Force Relay Only / Tor SOCKS5
+        - Nostr / Custom WebSocket Signaling
+        - Other / Mixed (describe in logs below)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Developer Logs (Optional)
+      description: Copy relevant lines from Settings → Developer → Developer Logs (strip any private relay secrets or peer info).
+      render: text

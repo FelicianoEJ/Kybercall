@@ -1,0 +1,33 @@
+name: Feature Request
+description: Propose a new capability, UX improvement, or protocol enhancement for Kybercall
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before proposing a feature, please make sure it aligns with [VALUES.md](../../blob/main/VALUES.md) (no central servers required, no telemetry, zero tolerance for backdoors).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What problem does this solve, or what workflow feels painful today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work from the user's perspective?
+    validations:
+      required: true
+
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy, Decentralization & Trade-Offs
+      description: Does this require any external servers, new permissions, or changes to the threat model?
+    validations:
+      required: false

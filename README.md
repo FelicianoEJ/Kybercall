@@ -1,18 +1,68 @@
 # Kybercall
 
-**Kybercall** is an Android-first, serverless peer-to-peer (P2P) voice, video, messaging, group chat, and encrypted file transfer application fully secured end-to-end with [`signalapp/libsignal`](https://github.com/signalapp/libsignal).
+[![CI](https://github.com/FelicianoEJ/Kybercall/actions/workflows/ci.yml/badge.svg)](https://github.com/FelicianoEJ/Kybercall/actions/workflows/ci.yml)
+[![Release](https://github.com/FelicianoEJ/Kybercall/actions/workflows/release.yml/badge.svg)](https://github.com/FelicianoEJ/Kybercall/releases)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+
+**Kybercall** is an Android-first, serverless peer-to-peer (P2P) voice, video, messaging, group chat, and encrypted file transfer application secured end-to-end with [`signalapp/libsignal`](https://github.com/signalapp/libsignal) — with **zero central servers, zero phone numbers, zero telemetry, and zero tolerance for backdoors**.
+
+> **[Download Latest Android APK (`v1.1.0`, `arm64-v8a`)](https://github.com/FelicianoEJ/Kybercall/releases/tag/v1.1.0)** · **[How Kybercall Works](docs/HOW_IT_WORKS.md)** · **[Our Values](VALUES.md)** · **[Privacy Policy](PRIVACY_POLICY.md)** · **[Security](SECURITY.md)**
+
+---
+
+## Why Kybercall? *(Because "Trust Us, Bro" Isn't a Cryptographic Primitive)*
+
+Let's take an affectionate look at the modern messaging landscape:
+
+- **"Give us your phone number, full contact book, and government-linked SIM so we can protect your *privacy*."**  
+  Nothing screams *anonymous* quite like handing your entire social graph to a server on screen one. Kybercall needs no phone number, no email, and no account — just scan a QR code and compare a 60-digit Safety Number.
+- **"End-to-end encrypted!\*"** *(\*Void where prohibited by cloud backups, AI chat assistants, link-preview scrapers, push notification metadata, ad-targeting graphs, and 43 third-party SDKs.)*  
+  Kybercall encrypts with **three independent layers** (Iroh QUIC ML-KEM TLS 1.3 + `libsignal` PQXDH/Kyber-1024 + RFC 9605 SFrame) and ships with **zero** Firebase, **zero** analytics, and **zero** ad SDKs.
+- **"Sorry, our central datacenter had a bad hair day, so you literally cannot call the person sitting three feet away on your own Wi-Fi."**  
+  Kybercall boots in **`Zero-Server (LAN & Direct)`** mode with **zero hardcoded servers**. Need to cross cellular NAT? Hot-swap any public, community, or self-hosted Iroh relay, Nostr relay, or Tor SOCKS5 proxy right inside the app — zero rebuild required.
+- **"Want to send a photo from your 50-megapixel camera? Best we can do is a 480p deep-fried potato — unless you subscribe to Ultra Platinum Nitro Max Plus for \$9.99/month."**  
+  Kybercall lets *you* pick **Standard**, **HD**, or **100% Uncompressed Original** (up to **100 MiB** chunked E2EE transfers), strips your GPS/EXIF metadata losslessly so pixels stay untouched, and lets your friends advertise what quality *they* prefer — all for \$0.00/month.
+- **"We promise we will never read your chats or lose your keys."**  
+  Kybercall doesn't ask you to trust a promise. Your vault is wrapped in your phone's hardware **StrongBox / TEE Keystore**, locked behind biometrics + `FLAG_SECURE`, and armed with a real **Self-Destruct (`WIPE`)** button that forensically shreds your data and destroys the hardware key on command (or after too many failed unlocks / days of inactivity).
+
+### The Completely Unbiased Comparison
+
+| Feature | Typical "Big Tech" / Cloud Messenger | Kybercall (`net.felicianoej.kybercall`) |
+| :--- | :--- | :--- |
+| **Account / Phone Number Required** | Phone number, email, and your entire address book | **None.** Offline QR ContactCard (`kybercall://`) |
+| **Central Server That Can Spy, Censor, or Go Down** | Mandatory | **None.** Direct P2P + user-controlled hot-swappable relays |
+| **Post-Quantum Ready** | "On our 2029 roadmap" | **Today:** `libsignal` PQXDH (**ML-KEM/Kyber-1024**) + SPQR + ML-KEM QUIC TLS 1.3 |
+| **Push / Telemetry / Trackers** | Firebase + analytics + crash telemetry | **Zero.** Not a single tracker or FCM token |
+| **Photo Compression & File Limits** | Forced potato JPEG unless you pay monthly | **Standard / HD / Uncompressed Original** + lossless EXIF strip + **100 MiB** resumable E2EE chunks |
+| **Panic / Emergency Erasure** | "Delete for me (still on our server for 90 days)" | **2-pass `fsync` Self-Destruct + Keystore KEK destruction** (manual, failed-unlock, or dead-man timer) |
+| **Backdoors / Key Escrow** | "We comply with all lawful requests" | **Zero tolerance. Ever.** Open-source GNU AGPL-3.0-only |
+
+---
+
+## Our Values (Non-Negotiable)
+
+Kybercall is built on **full user privacy, cryptographic defense-in-depth, and zero tolerance for backdoors**:
+
+- **No Backdoors, Ever**: No master keys, no key escrow, no client-side scanning, no weakened crypto, and no silent telemetry.
+- **Zero Central Servers / Zero Lock-In**: Runs with zero configured servers on LAN/direct IP; every relay, discovery service, or Tor proxy is under your control at runtime.
+- **Radical Transparency**: Licensed under **GNU AGPL-3.0-only** — inspect every line of Rust and Kotlin yourself.
+- **Honest Threat Modeling**: We tell you clearly what P2P protects and what trade-offs exist (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
+
+Read our full principles in **[VALUES.md](VALUES.md)** and our vulnerability disclosure policy in **[SECURITY.md](SECURITY.md)**.
+
+---
 
 ## Architecture Highlights
 
 - **Zero Custom Servers / Zero Build-Time Lock-In**: Runs out-of-the-box with zero configured relays (direct IP + local LAN mDNS) and lets users dynamically configure, health-probe, import/export (`kybercall-net://` QR/JSON with default secret redaction), and hot-reload custom **Iroh relays** (with optional **Iroh Services RCAN API keys**, static **Bearer tokens**, and custom **QAD UDP ports**), **Nostr (`wss://`) / WebSocket signaling relays**, **Mainline DHT / Pkarr publishers**, **Force-Relay IP-privacy mode**, and **SOCKS5 proxies** at runtime.
 - **Three-Layer Cryptographic Defense-in-Depth**:
   1. **Transport**: Iroh QUIC + post-quantum ML-KEM TLS 1.3 mutual Ed25519 `EndpointId` authentication (`iroh 1.7`) with Android JNI DNS64 integration.
-  2. **Signaling, Identity, Chat & Key Exchange**: `signalapp/libsignal` (`v0.110.0`) **PQXDH** (X25519 + ML-KEM/Kyber1024), **Double Ratchet**, **SPQR** post-quantum healing, **Signal Safety Numbers** (60-digit + scannable QR), and QUIC↔Signal HMAC-SHA256 channel binding.
+  2. **Signaling, Identity, Chat & Key Exchange**: `signalapp/libsignal` (`v0.110.0`) **PQXDH** (X25519 + ML-KEM/Kyber-1024), **Double Ratchet**, **SPQR** post-quantum healing, **Signal Safety Numbers** (60-digit + scannable QR), and QUIC↔Signal HMAC-SHA256 channel binding.
   3. **Real-Time Media Frames**: **RFC 9605 SFrame** (`AES-256-GCM` + HKDF-SHA512 + 256-frame replay window) keyed & rotated via `libsignal` over **Media over QUIC (`moq-lite-07`)**.
 - **Serverless E2EE Messaging, Group Chat & Async Voice Notes**:
   - 1:1 and **serverless group chats** via pairwise Signal PQXDH fan-out with automatic roster recovery and a durable SQLCipher **`pending_deliveries`** offline queue that flushes automatically on reconnect.
   - Mono 24 kHz / 32 kbps AAC-LC **voice notes** with live waveform recording and inline playback.
-- **Configurable Photo Quality, EXIF Stripping & Resumable 100 MB Chunked E2EE File Transfer**:
+- **Configurable Photo Quality, EXIF Stripping & Resumable 100 MiB Chunked E2EE File Transfer**:
   - Configurable default photo quality (**Standard** 1600 px / 85%, **HD** 2560 px / 92%, **Original** uncompressed) with 1-tap per-photo override chips, EXIF orientation correction, lossless JPEG EXIF/GPS/IPTC/COM metadata stripping, and **advisory peer quality preference hints**.
   - Attachments `≤ 4 MiB` travel inline; files `> 4 MiB` up to **100 MiB** use streaming **256 KiB AES-256-GCM chunked encryption** (`filesDir/e2ee_blobs/`) pulled on demand or per Wi-Fi/Cellular auto-download thresholds over dedicated Iroh QUIC ALPN **`/kybercall/file/1`** (`KCFT` v1) with HMAC authentication, O(1) seek chunk resume, and full-file SHA-256 verification.
   - Explicit **Save to Gallery / Downloads** (`MediaStore`) and automatic forensic shredding of temporary export caches.
@@ -23,7 +73,9 @@
   - `rust/` (`kybercall-crypto`, `kybercall-storage`, `kybercall-signaling`, `kybercall-media`, `kybercall-core`, `kybercall-ffi` via UniFFI 0.33 + JNI) ready for future iOS/Desktop clients.
   - Native 64-bit Android (`minSdk 26`, `arm64-v8a` + `x86_64`, **16 KB ELF page alignment**): Jetpack Compose Material 3 Modern Glass UI, customizable accents/wallpapers, **OLED Pitch-Black Energy Saver**, live mid-call H.264 quality/filter/exposure controls, video call screen-awake/lockscreen handoff, unified rolling `[Rust]` + `[Android]` Developer Logs, and built-in **Everyday & Technical How-To Guides**.
 
-## Quick Start
+---
+
+## Quick Start (Build From Source)
 
 ```bash
 # 1. Verify / install Android NDK, 64-bit Rust Android targets, and cargo-ndk
@@ -39,11 +91,22 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 ./scripts/verify-16kb-alignment.sh
 ```
 
-## Documentation
+---
 
-- [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) — Complete architecture guide with Mermaid diagrams & flowcharts covering session setup, 3-layer encryption, serverless groups & offline queue, chunked E2EE file transfer (`/kybercall/file/1`), photo quality/peer hints, biometric lock & self-destruct, Iroh relays & NAT hole-punching, and every network connection option.
-- [docs/PROTOCOL.md](docs/PROTOCOL.md) — Three-layer cryptographic design, channel binding, wire framing (`/kybercall/ctrl/1`, `moq-lite-07`, `/kybercall/file/1`), group fan-out, and serverless prekey lifecycle.
-- [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) — Threat mitigations, CVE-2026-113380 teardown hardening, EXIF/cache hygiene, forensic self-destruct, and explicit P2P trade-offs.
+## Documentation, Policies & Community
+
+| Document | Purpose |
+| :--- | :--- |
+| [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | Complete architecture guide with Mermaid diagrams covering session setup, 3-layer crypto, groups, `/kybercall/file/1`, biometrics/self-destruct, relays & NAT traversal |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | Cryptographic design, channel binding, ALPN framing (`/kybercall/ctrl/1`, `moq-lite-07`, `/kybercall/file/1`), and serverless prekey lifecycle |
+| [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Security guarantees, CVE-2026-113380 teardown hardening, EXIF/cache hygiene, and explicit P2P trade-offs |
+| [VALUES.md](VALUES.md) | Our non-negotiable privacy, security, user-sovereignty, and zero-backdoor principles |
+| [PRIVACY_POLICY.md](PRIVACY_POLICY.md) | Zero-collection privacy policy, local encrypted storage, permissions, and relay trade-offs |
+| [TERMS_OF_USE.md](TERMS_OF_USE.md) | Open-source usage terms, no-911 emergency call notice, and serverless custody disclaimers |
+| [SECURITY.md](SECURITY.md) | Private vulnerability reporting, zero-backdoors pledge, and cryptographic audit scope |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to report bugs (with redacted logs), propose features, build locally, and open PRs |
+
+---
 
 ## Project Info & License
 
