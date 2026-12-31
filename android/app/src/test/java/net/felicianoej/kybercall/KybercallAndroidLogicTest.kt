@@ -661,4 +661,45 @@ class KybercallAndroidLogicTest {
         val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02)
         assertTrue(pngBytes.contentEquals(net.felicianoej.kybercall.media.JpegExifStripper.stripLossless(pngBytes)))
     }
+
+    @Test
+    fun legalMarkdownParserHandlesSectionsTablesAndInlineFormatting() {
+        val sample = """
+            # Kybercall Privacy Policy
+
+            **Effective Date:** Dec 30, 2026
+
+            ---
+
+            ## 1. Zero Collection
+            We collect **nothing** via `net.felicianoej.kybercall`.
+            - No [Firebase](https://example.org) :x:
+            1. Full E2EE :white_check_mark:
+
+            ## 2. Permissions
+            | Permission | Purpose |
+            | :--- | :--- |
+            | `CAMERA` | Video calls |
+        """.trimIndent()
+
+        val parsed = net.felicianoej.kybercall.ui.settings.LegalMarkdownParser.parse(sample, "Fallback")
+        assertEquals("Kybercall Privacy Policy", parsed.title)
+        assertEquals(3, parsed.sections.size)
+        assertEquals("1. Zero Collection", parsed.sections[1].heading)
+        assertTrue(parsed.sections[1].blocks.any { it.text.contains("We collect nothing via net.felicianoej.kybercall.") })
+        assertTrue(parsed.sections[1].blocks.any { it.text.contains("No Firebase (https://example.org) ✗") })
+        assertTrue(parsed.sections[1].blocks.any { it.text.contains("1. Full E2EE ✓") })
+        assertEquals("2. Permissions", parsed.sections[2].heading)
+        assertEquals(1, parsed.sections[2].blocks.size)
+        assertEquals("CAMERA — Video calls", parsed.sections[2].blocks[0].text)
+
+        assertEquals(
+            net.felicianoej.kybercall.ui.settings.LegalDocumentType.TERMS,
+            net.felicianoej.kybercall.ui.settings.LegalDocumentType.fromRouteKey("terms")
+        )
+        assertEquals(
+            net.felicianoej.kybercall.ui.settings.LegalDocumentType.PRIVACY,
+            net.felicianoej.kybercall.ui.settings.LegalDocumentType.fromRouteKey("unknown")
+        )
+    }
 }

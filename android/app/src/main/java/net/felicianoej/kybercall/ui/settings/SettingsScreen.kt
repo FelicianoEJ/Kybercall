@@ -75,6 +75,7 @@ fun SettingsScreen(
     onOpenNetworkConnections: () -> Unit,
     onOpenDeveloperLogs: () -> Unit,
     onOpenLoopbackDiagnostic: () -> Unit,
+    onOpenLegal: (LegalDocumentType) -> Unit,
     onBack: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -353,19 +354,53 @@ fun SettingsScreen(
                 }
             }
 
-            // Licensing & Cryptography Attribution
+            // About, Privacy, Terms & Values
             KybercallGlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("About & License", style = MaterialTheme.typography.titleMedium, color = cs.primary)
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("About, Privacy & Legal", style = MaterialTheme.typography.titleMedium, color = cs.primary)
                     Text(
-                        text = "Kybercall v$rustVersion · 64-bit Android (arm64-v8a / x86_64, 16 KB ELF aligned)",
+                        text = "Kybercall v$rustVersion · net.felicianoej.kybercall · 64-bit Android (16 KB ELF aligned)",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "Licensed under GNU AGPL-3.0-only. Cryptography powered by signalapp/libsignal (PQXDH + Double Ratchet + SPQR) and RFC 9605 SFrame over moq-lite-07 / Iroh QUIC.",
+                        text = "Licensed under GNU AGPL-3.0-only · https://www.felicianoej.net/ · Powered by signalapp/libsignal (PQXDH + Double Ratchet + SPQR) and RFC 9605 SFrame over moq-lite-07 / Iroh QUIC.",
                         style = MaterialTheme.typography.labelMedium,
                         color = cs.onSurfaceVariant
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onOpenLegal(LegalDocumentType.PRIVACY) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Privacy Policy", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onOpenLegal(LegalDocumentType.TERMS) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Terms of Use", maxLines = 1)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onOpenLegal(LegalDocumentType.VALUES) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Our Values", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onOpenLegal(LegalDocumentType.SECURITY) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Security Policy", maxLines = 1)
+                        }
+                    }
                 }
             }
         }

@@ -4,8 +4,10 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val repoRootDir = rootProject.projectDir.resolve("..").canonicalFile
 val rustWorkspaceDir = rootProject.projectDir.resolve("../rust").canonicalFile
 val generatedUniffiDir = layout.buildDirectory.dir("generated/uniffi/kotlin")
+val generatedLegalAssetsDir = layout.buildDirectory.dir("generated/assets/legal")
 val jniLibsDir = projectDir.resolve("src/main/jniLibs")
 
 val abisList = ((findProperty("kybercall.abis") as String?) ?: "arm64-v8a,x86_64")
@@ -47,6 +49,7 @@ android {
     sourceSets {
         getByName("main") {
             kotlin.srcDir(generatedUniffiDir)
+            assets.srcDir(generatedLegalAssetsDir)
         }
     }
 
@@ -188,6 +191,19 @@ val generateUniffiKotlin by tasks.registering(Exec::class) {
         "--language", "kotlin",
         "--out-dir", outDir.absolutePath
     )
+}
+
+val syncLegalAssets by tasks.registering(Sync::class) {
+    group = "resources"
+    description = "Bundle root Privacy Policy, Terms of Use, Values, and Security Policy markdown files as offline Android assets"
+    from(repoRootDir) {
+        include("PRIVACY_POLICY.md", "TERMS_OF_USE.md", "VALUES.md", "SECURITY.md")
+    }
+    into(generatedLegalAssetsDir.map { it.dir("legal") })
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(syncLegalAssets)
 }
 
 val skipRustBuild = (findProperty("kybercall.skipRustBuild") as String?) == "true"

@@ -46,6 +46,7 @@ fun OnboardingScreen(
         mutableStateOf(localIdentity?.displayName ?: "")
     }
     var alwaysReachable by remember { mutableStateOf(false) }
+    var viewingLegalDoc by remember { mutableStateOf<net.felicianoej.kybercall.ui.settings.LegalDocumentType?>(null) }
 
     Column(
         modifier = Modifier
@@ -168,6 +169,49 @@ fun OnboardingScreen(
             shape = RoundedCornerShape(14.dp)
         ) {
             Text("Enter Kybercall")
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            androidx.compose.material3.TextButton(
+                onClick = { viewingLegalDoc = net.felicianoej.kybercall.ui.settings.LegalDocumentType.PRIVACY }
+            ) {
+                Text("Privacy Policy", style = MaterialTheme.typography.labelMedium)
+            }
+            Text("·", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            androidx.compose.material3.TextButton(
+                onClick = { viewingLegalDoc = net.felicianoej.kybercall.ui.settings.LegalDocumentType.TERMS }
+            ) {
+                Text("Terms of Use", style = MaterialTheme.typography.labelMedium)
+            }
+            Text("·", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            androidx.compose.material3.TextButton(
+                onClick = { viewingLegalDoc = net.felicianoej.kybercall.ui.settings.LegalDocumentType.VALUES }
+            ) {
+                Text("Values", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+
+    val openDoc = viewingLegalDoc
+    if (openDoc != null) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { viewingLegalDoc = null },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            androidx.compose.foundation.layout.Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                net.felicianoej.kybercall.ui.settings.LegalDocumentsScreen(
+                    initialDocument = openDoc,
+                    onBack = { viewingLegalDoc = null },
+                )
+            }
         }
     }
 }

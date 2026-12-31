@@ -684,6 +684,20 @@ private fun KybercallRootHost(
                     onOpenNetworkConnections = { navController.navigate("network") },
                     onOpenDeveloperLogs = { navController.navigate("devlogs") },
                     onOpenLoopbackDiagnostic = { navController.navigate("loopback") },
+                    onOpenLegal = { doc -> navController.navigate("legal/${doc.routeKey}") },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable(
+                route = "legal/{tab}",
+                arguments = listOf(navArgument("tab") { type = NavType.StringType })
+            ) { entry ->
+                val initialDoc = net.felicianoej.kybercall.ui.settings.LegalDocumentType.fromRouteKey(
+                    entry.arguments?.getString("tab")
+                )
+                net.felicianoej.kybercall.ui.settings.LegalDocumentsScreen(
+                    initialDocument = initialDoc,
                     onBack = { navController.popBackStack() }
                 )
             }
