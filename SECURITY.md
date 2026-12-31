@@ -10,8 +10,8 @@ Kybercall has a **strict, zero-tolerance policy against backdoors, key escrow, m
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `1.1.x` (`net.felicianoej.kybercall`) | :white_check_mark: Active | Current release branch (`main`) |
-| `1.0.x` (pre-rename archive) | :x: Superseded | Upgrade to `Kybercall v1.1.0+` |
+| `1.2.x` (`net.felicianoej.kybercall`) | :white_check_mark: Active | Current officially signed release branch (`main`) |
+| `1.0.x – 1.1.x` | :x: Superseded | Upgrade to signed `Kybercall v1.2.0+` |
 
 ---
 

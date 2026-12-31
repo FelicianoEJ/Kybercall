@@ -12,7 +12,7 @@
 
 **Kybercall** is an Android-first, serverless peer-to-peer (P2P) voice, video, messaging, group chat, and encrypted file transfer application secured end-to-end with [`signalapp/libsignal`](https://github.com/signalapp/libsignal) — with **zero central servers, zero phone numbers, zero telemetry, and zero tolerance for backdoors**.
 
-> **[Download Latest Android APK (`v1.1.0`, `arm64-v8a`)](https://github.com/FelicianoEJ/Kybercall/releases/tag/v1.1.0)** · **[How Kybercall Works](docs/HOW_IT_WORKS.md)** · **[Our Values](VALUES.md)** · **[Privacy Policy](PRIVACY_POLICY.md)** · **[Security](SECURITY.md)**
+> **[Download Latest Android APK (`v1.2.0`, `arm64-v8a` & `x86_64`)](https://github.com/FelicianoEJ/Kybercall/releases/latest)** · **[How Kybercall Works](docs/HOW_IT_WORKS.md)** · **[Our Values](VALUES.md)** · **[Privacy Policy](PRIVACY_POLICY.md)** · **[Security](SECURITY.md)**
 
 ---
 

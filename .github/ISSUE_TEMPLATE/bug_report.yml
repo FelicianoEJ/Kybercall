@@ -36,8 +36,8 @@ body:
     id: version
     attributes:
       label: Kybercall Version / Commit
-      description: Example — v1.1.0 (versionCode 110) or commit SHA
-      placeholder: v1.1.0 (arm64-v8a)
+      description: Example — v1.2.0 (versionCode 120) or commit SHA
+      placeholder: v1.2.0 (arm64-v8a)
     validations:
       required: true
 

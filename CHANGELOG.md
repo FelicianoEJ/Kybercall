@@ -8,9 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [1.2.0] - 2026-12-31
+
 ### Added
+- **Official Release APK Code Signing**: Dedicated 20-year RSA-4096 `Kybercall Code Signing` certificate (valid through Dec 25, 2046) with public SHA-256 fingerprint published in `README.md` and `SECURITY.md` for independent verification (`apksigner verify --print-certs`).
 - **Offline Embedded Legal & Policy Viewer**: Bundled [`PRIVACY_POLICY.md`](PRIVACY_POLICY.md), [`TERMS_OF_USE.md`](TERMS_OF_USE.md), [`VALUES.md`](VALUES.md), and [`SECURITY.md`](SECURITY.md) directly into the APK via Gradle `syncLegalAssets`, viewable offline in **Settings → About, Privacy & Legal** and from **Onboarding**.
-- **Kybercall Quantum Hex Call Brand Identity**: Redesigned full Android Adaptive Icon (`background`, `foreground`, and Android 13+ Material You `monochrome` layers), dedicated 24 dp transparent status-bar notification icon, in-app `KybercallLogoBadge` across Onboarding/Contacts/Lock/Settings, and canonical SVG/PNG assets (`docs/assets/`).
+- **Kybercall Quantum Hex Call Brand Identity**: Redesigned full Android Adaptive Icon (`background`, `foreground`, and Android 13+ Material You `monochrome` layers), dedicated 24 dp transparent status-bar notification icon, in-app `KybercallLogoBadge` across Onboarding/Contacts/Lock/Settings, and canonical SVG/PNG + social preview assets (`docs/assets/`).
 - **Automated CI & Release Pipelines**: Added GitHub Actions workflows for Rust tests + zero-warning Clippy, Android ARM64 unit tests + Lint + 16 KB ELF alignment checks (`.github/workflows/ci.yml`), and multi-ABI (`arm64-v8a`, `x86_64`) verified APK publishing with `SHA256SUMS.txt` (`.github/workflows/release.yml`), upgraded to `actions/checkout@v7` for Git SHA-256 repository compatibility.
 - **Public Community & Governance Docs**: Added `PRIVACY_POLICY.md`, `TERMS_OF_USE.md`, `VALUES.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, GitHub issue/PR templates, and `.github/dependabot.yml`.
 
