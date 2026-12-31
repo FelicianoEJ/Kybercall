@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible environment setup for building Scytale (Rust core + Android 64-bit)
+# Reproducible environment setup for building Kybercall (Rust core + Android 64-bit)
 NDK_VERSION="${NDK_VERSION:-28.2.13676358}"
 
 echo "==> Checking ANDROID_HOME (${ANDROID_HOME:-unset})"
@@ -30,4 +30,4 @@ for tool in clang cmake make protoc java gradle; do
   fi
 done
 
-echo "==> Scytale Android build environment is ready."
+echo "==> Kybercall Android build environment is ready."

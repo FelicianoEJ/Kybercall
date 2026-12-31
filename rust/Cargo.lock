@@ -2456,6 +2456,151 @@ dependencies = [
 ]
 
 [[package]]
+name = "kybercall-core"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "hex",
+ "iroh",
+ "kybercall-crypto",
+ "kybercall-media",
+ "kybercall-signaling",
+ "kybercall-storage",
+ "libsignal-protocol",
+ "prost",
+ "rand 0.9.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "kybercall-crypto"
+version = "1.0.0"
+dependencies = [
+ "aes-gcm",
+ "async-trait",
+ "hex",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "libsignal-protocol",
+ "rand 0.9.5",
+ "serde",
+ "sframe",
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "kybercall-ffi"
+version = "1.0.0"
+dependencies = [
+ "android_logger",
+ "jni 0.22.5",
+ "kybercall-core",
+ "kybercall-crypto",
+ "kybercall-media",
+ "kybercall-signaling",
+ "kybercall-storage",
+ "log",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "uniffi",
+ "zeroize",
+]
+
+[[package]]
+name = "kybercall-media"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "iroh",
+ "kybercall-crypto",
+ "moq-net",
+ "moq-transport-iroh",
+ "rustls",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "kybercall-signaling"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "data-encoding",
+ "futures-util",
+ "hex",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "iroh",
+ "iroh-mdns-sd",
+ "iroh-relay",
+ "iroh-services",
+ "k256",
+ "kybercall-crypto",
+ "kybercall-storage",
+ "libsignal-protocol",
+ "prost",
+ "prost-build",
+ "rand 0.9.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "kybercall-storage"
+version = "1.0.0"
+dependencies = [
+ "aes",
+ "async-trait",
+ "base64 0.22.1",
+ "cbc",
+ "hex",
+ "hmac 0.13.0",
+ "kybercall-crypto",
+ "libsignal-protocol",
+ "rand 0.9.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.3",
+ "thiserror 2.0.24",
+ "tokio",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4046,151 +4191,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "scytale-core"
-version = "1.0.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-util",
- "hex",
- "iroh",
- "libsignal-protocol",
- "prost",
- "rand 0.9.5",
- "rustls",
- "scytale-crypto",
- "scytale-media",
- "scytale-signaling",
- "scytale-storage",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.24",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "scytale-crypto"
-version = "1.0.0"
-dependencies = [
- "aes-gcm",
- "async-trait",
- "hex",
- "hkdf 0.12.4",
- "hmac 0.12.1",
- "libsignal-protocol",
- "rand 0.9.5",
- "serde",
- "sframe",
- "sha2 0.10.9",
- "thiserror 2.0.24",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "scytale-ffi"
-version = "1.0.0"
-dependencies = [
- "android_logger",
- "jni 0.22.5",
- "log",
- "scytale-core",
- "scytale-crypto",
- "scytale-media",
- "scytale-signaling",
- "scytale-storage",
- "thiserror 2.0.24",
- "tokio",
- "tracing",
- "uniffi",
- "zeroize",
-]
-
-[[package]]
-name = "scytale-media"
-version = "1.0.0"
-dependencies = [
- "bytes",
- "iroh",
- "moq-net",
- "moq-transport-iroh",
- "rustls",
- "scytale-crypto",
- "thiserror 2.0.24",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "scytale-signaling"
-version = "1.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "data-encoding",
- "futures-util",
- "hex",
- "hkdf 0.12.4",
- "hmac 0.12.1",
- "iroh",
- "iroh-mdns-sd",
- "iroh-relay",
- "iroh-services",
- "k256",
- "libsignal-protocol",
- "prost",
- "prost-build",
- "rand 0.9.5",
- "rustls",
- "scytale-crypto",
- "scytale-storage",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.24",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "scytale-storage"
-version = "1.0.0"
-dependencies = [
- "aes",
- "async-trait",
- "base64 0.22.1",
- "cbc",
- "hex",
- "hmac 0.13.0",
- "libsignal-protocol",
- "rand 0.9.5",
- "rusqlite",
- "scytale-crypto",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.3",
- "thiserror 2.0.24",
- "tokio",
- "url",
- "uuid",
- "zeroize",
 ]
 
 [[package]]

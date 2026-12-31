@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "scytale-crypto",
-    "scytale-storage",
-    "scytale-signaling",
-    "scytale-media",
-    "scytale-core",
-    "scytale-ffi",
+    "kybercall-crypto",
+    "kybercall-storage",
+    "kybercall-signaling",
+    "kybercall-media",
+    "kybercall-core",
+    "kybercall-ffi",
     "uniffi-bindgen-cli",
 ]
 
@@ -33,7 +33,7 @@ moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "
 moq-net = { git = "https://github.com/moq-dev/moq", rev = "333b92575f", features = ["async"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
-# Encrypted local persistence (SQLCipher backed by Scytale's pure-Rust RustCrypto provider — zero OpenSSL/Perl)
+# Encrypted local persistence (SQLCipher backed by Kybercall's pure-Rust RustCrypto provider — zero OpenSSL/Perl)
 rusqlite = { version = "0.44.0", features = ["bundled-sqlcipher"] }
 
 # Serverless Nostr / generic WebSocket signaling
@@ -65,11 +65,11 @@ uuid = { version = "1", features = ["v4"] }
 uniffi = { version = "0.33.0", features = ["tokio"] }
 
 # Workspace internal crates
-scytale-crypto = { path = "scytale-crypto" }
-scytale-storage = { path = "scytale-storage" }
-scytale-signaling = { path = "scytale-signaling" }
-scytale-media = { path = "scytale-media" }
-scytale-core = { path = "scytale-core" }
+kybercall-crypto = { path = "kybercall-crypto" }
+kybercall-storage = { path = "kybercall-storage" }
+kybercall-signaling = { path = "kybercall-signaling" }
+kybercall-media = { path = "kybercall-media" }
+kybercall-core = { path = "kybercall-core" }
 
 [profile.release]
 opt-level = "z"

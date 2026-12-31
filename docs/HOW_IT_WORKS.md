@@ -1,6 +1,6 @@
-# How Scytale Works
+# How Kybercall Works
 
-This guide explains Scytale's end-to-end architecture, cryptographic layers, session and call establishment, serverless group chat and async voice notes, configurable photo quality and 100 MB chunked E2EE file transfers, biometric lock and forensic self-destruct, how Iroh relays and NAT traversal work, and what every option in **Network Connections** does.
+This guide explains Kybercall's end-to-end architecture, cryptographic layers, session and call establishment, serverless group chat and async voice notes, configurable photo quality and 100 MB chunked E2EE file transfers, biometric lock and forensic self-destruct, how Iroh relays and NAT traversal work, and what every option in **Network Connections** does.
 
 ---
 
@@ -11,7 +11,7 @@ This guide explains Scytale's end-to-end architecture, cryptographic layers, ses
 3. [Three-Layer Encryption & Key Hierarchy](#3-three-layer-encryption--key-hierarchy)
 4. [Call Establishment, Media Streaming, Screen-Awake Policy & Hardened Hangup](#4-call-establishment-media-streaming-screen-awake-policy--hardened-hangup)
 5. [Serverless E2EE Chat, Group Mesh, Voice Notes & Offline Delivery Queue](#5-serverless-e2ee-chat-group-mesh-voice-notes--offline-delivery-queue)
-6. [Photo Quality, EXIF Stripping, Peer Hints & Chunked E2EE File Transfer (/scytale/file/1)](#6-photo-quality-exif-stripping-peer-hints--chunked-e2ee-file-transfer-scytalefile1)
+6. [Photo Quality, EXIF Stripping, Peer Hints & Chunked E2EE File Transfer (/kybercall/file/1)](#6-photo-quality-exif-stripping-peer-hints--chunked-e2ee-file-transfer-kybercallfile1)
 7. [Biometric Lock, Screen Shield, Cache Hygiene & Forensic Self-Destruct](#7-biometric-lock-screen-shield-cache-hygiene--forensic-self-destruct)
 8. [How Iroh Relays, NAT Traversal & Hole-Punching Work](#8-how-iroh-relays-nat-traversal--hole-punching-work)
 9. [Complete Guide to Network Connection Options](#9-complete-guide-to-network-connection-options)
@@ -21,7 +21,7 @@ This guide explains Scytale's end-to-end architecture, cryptographic layers, ses
 
 ## 1. High-Level System Architecture
 
-Scytale has **no central backend, no phone-number registration, no Google FCM push server, and no hardcoded relays**. Every Android phone runs the same shared Rust cryptographic and networking engine locally inside the app process.
+Kybercall has **no central backend, no phone-number registration, no Google FCM push server, and no hardcoded relays**. Every Android phone runs the same shared Rust cryptographic and networking engine locally inside the app process.
 
 ```mermaid
 flowchart TD
@@ -32,24 +32,24 @@ flowchart TD
         SecUX["Device Security (BiometricPrompt, FLAG_SECURE, CallWindowPolicy, Self-Destruct Shredder)"]
         Telecom["Jetpack Core-Telecom & Foreground Services (CallStyle, PARTIAL_WAKE_LOCK, Always-Reachable)"]
         Keystore["Android Keystore (StrongBox / TEE AES-256-GCM Key Wrapper)"]
-        Repo["ScytaleRepository (StateFlows, ConnectivityManager, Auto-Download Policy)"]
+        Repo["KybercallRepository (StateFlows, ConnectivityManager, Auto-Download Policy)"]
     end
 
     subgraph Bridge["Native Bridge (64-bit ARM64 / x86_64, 16 KB Aligned)"]
-        JNI["ScytaleAndroidJni (Registers JavaVM + AppContext for Android DNS64)"]
-        UniFFI["UniFFI 0.33 Bindings (libscytale_ffi.so)"]
+        JNI["KybercallAndroidJni (Registers JavaVM + AppContext for Android DNS64)"]
+        UniFFI["UniFFI 0.33 Bindings (libkybercall_ffi.so)"]
     end
 
     subgraph Rust["Shared Rust Core Workspace"]
-        Core["scytale-core (Call FSM, Chat & Group Mesh, Offline Queue, /scytale/file/1 Server/Client)"]
-        Crypto["scytale-crypto (libsignal v0.110 PQXDH, Double Ratchet, SPQR, RFC 9605 SFrame, AES-256-GCM File Cipher)"]
-        Storage["scytale-storage (Pure-Rust SQLCipher AES-256 Vault + e2ee_blobs Store)"]
-        Signaling["scytale-signaling (Iroh Endpoint, RCAN Relay Auth, Pkarr/mDNS, Nostr/WS)"]
-        Media["scytale-media (Media over QUIC moq-lite-07, Audio/Video SFrame Tracks)"]
+        Core["kybercall-core (Call FSM, Chat & Group Mesh, Offline Queue, /kybercall/file/1 Server/Client)"]
+        Crypto["kybercall-crypto (libsignal v0.110 PQXDH, Double Ratchet, SPQR, RFC 9605 SFrame, AES-256-GCM File Cipher)"]
+        Storage["kybercall-storage (Pure-Rust SQLCipher AES-256 Vault + e2ee_blobs Store)"]
+        Signaling["kybercall-signaling (Iroh Endpoint, RCAN Relay Auth, Pkarr/mDNS, Nostr/WS)"]
+        Media["kybercall-media (Media over QUIC moq-lite-07, Audio/Video SFrame Tracks)"]
     end
 
     subgraph Net["Decentralized Transport & Optional Relays"]
-        QUIC["Iroh 1.7 QUIC + ML-KEM TLS 1.3 (ALPNs: /scytale/ctrl/1, moq-lite-07, /scytale/file/1)"]
+        QUIC["Iroh 1.7 QUIC + ML-KEM TLS 1.3 (ALPNs: /kybercall/ctrl/1, moq-lite-07, /kybercall/file/1)"]
         Relay["Optional Iroh Relays (Outbound HTTPS/WSS 443 + QAD UDP 7842)"]
         Discovery["Discovery (LAN mDNS / Pkarr HTTPS / DNS)"]
         Ring["Optional Signaling Relays (Nostr wss:// / Custom WebSocket)"]
@@ -77,7 +77,7 @@ flowchart TD
 ```
 
 ### Key Architectural Principles
-- **Local-First Security**: All identities, Signal sessions, chat & group history, inline attachments, offline delivery queues, file transfer keys, and network profiles live in an encrypted **SQLCipher** database (`filesDir/scytale_vault.sqlite`) using Scytale's pure-Rust RustCrypto AES-256-CBC/PBKDF2 provider (zero OpenSSL/Perl). Large files (`> 4 MiB`) live encrypted per chunk in `filesDir/e2ee_blobs/<transfer_id>.enc`.
+- **Local-First Security**: All identities, Signal sessions, chat & group history, inline attachments, offline delivery queues, file transfer keys, and network profiles live in an encrypted **SQLCipher** database (`filesDir/kybercall_vault.sqlite`) using Kybercall's pure-Rust RustCrypto AES-256-CBC/PBKDF2 provider (zero OpenSSL/Perl). Large files (`> 4 MiB`) live encrypted per chunk in `filesDir/e2ee_blobs/<transfer_id>.enc`.
 - **Hardware-Backed Vault Unlock**: The 32-byte database key is wrapped inside **Android Keystore (StrongBox or TEE)**, unwrapped only while opening SQLCipher, and immediately zeroized from JVM memory.
 - **Zero Build-Time Server Lock-In**: The app ships with an empty relay list (`Zero-Server (LAN & Direct)`). Every relay, API key, discovery resolver, and signaling endpoint is configured and hot-reloaded at runtime without restarting.
 
@@ -85,7 +85,7 @@ flowchart TD
 
 ## 2. Device Identity, Encrypted Vault & Serverless Pairing
 
-Because there is no account server or central prekey directory, peers establish cryptographic trust directly via a **ContactCard** (`scytale://pair?v=1&d=<base64url>`).
+Because there is no account server or central prekey directory, peers establish cryptographic trust directly via a **ContactCard** (`kybercall://pair?v=1&d=<base64url>`).
 
 ```mermaid
 flowchart LR
@@ -96,7 +96,7 @@ flowchart LR
     end
 
     subgraph Card["2. ContactCard Export (QR or Share Link)"]
-        SigID --> URI["scytale://pair?v=1&d=..."]
+        SigID --> URI["kybercall://pair?v=1&d=..."]
         IrohID --> URI
         Hints["Active Relay URL Hints + Pair Tag Secret"] --> URI
     end
@@ -117,7 +117,7 @@ flowchart LR
 
 ### Safety Numbers & Identity Change Blocking
 - Both peers compute identical **60-digit Signal Safety Numbers** (and a scannable binary QR fingerprint using `libsignal_protocol::Fingerprint`, version 2, 5,200 SHA-512 iterations).
-- If a contact's cryptographic `IdentityKey` ever changes unexpectedly (for example, device reinstall, Self-Destruct wipe, or an active MITM attempt), Scytale immediately transitions that contact to `IdentityChanged`, displays a prominent warning banner, and **hard-blocks calls** until the user explicitly re-verifies Safety Numbers.
+- If a contact's cryptographic `IdentityKey` ever changes unexpectedly (for example, device reinstall, Self-Destruct wipe, or an active MITM attempt), Kybercall immediately transitions that contact to `IdentityChanged`, displays a prominent warning banner, and **hard-blocks calls** until the user explicitly re-verifies Safety Numbers.
 
 ---
 
@@ -135,7 +135,7 @@ flowchart LR
     end
 
     subgraph L3["Layer 3: RFC 9605 SFrame (Live Media)"]
-        HKDF["HKDF-SHA512 Domain Separation (scytale-sframe-audio-v1 / video-v1)"]
+        HKDF["HKDF-SHA512 Domain Separation (kybercall-sframe-audio-v1 / video-v1)"]
         SFrame["AES-256-GCM Per-Frame Encryption + KID + CTR Replay Window (256)"]
         Voice --> SFrame
         Video --> SFrame
@@ -157,8 +157,8 @@ flowchart LR
     subgraph L1["Layer 1: Iroh 1.7 QUIC + TLS 1.3"]
         TLS["Post-Quantum ML-KEM TLS 1.3 + Mutual Ed25519 EndpointId Auth"]
         SFrame -->|"moq-lite-07 Broadcasts"| TLS
-        Signal -->|"/scytale/ctrl/1 WireEnvelope"| TLS
-        ChunkGCM -->|"/scytale/file/1 SCFT v1 Pull"| TLS
+        Signal -->|"/kybercall/ctrl/1 WireEnvelope"| TLS
+        ChunkGCM -->|"/kybercall/file/1 KCFT v1 Pull"| TLS
     end
 
     TLS -->|"Encrypted QUIC Datagrams (Direct UDP or Zero-Knowledge Relay)"| Wire["Untrusted Network / Relay"]
@@ -168,16 +168,16 @@ flowchart LR
 1. **Layer 1 — Transport (`iroh 1.7` QUIC + ML-KEM TLS 1.3)**: Encrypts all packet headers/streams on the wire and mutually authenticates both peers' 32-byte Ed25519 `EndpointId`s. Relays cannot read QUIC payloads.
 2. **Layer 2 — Control, Messaging, Groups & Key Exchange (`signalapp/libsignal v0.110.0`)**: Provides post-quantum initial key agreement (**PQXDH**), forward secrecy and post-compromise security (**Double Ratchet** + **SPQR**), and cryptographic authentication of every call offer, answer, media key rotation, hangup, 1:1 message, pairwise group message, voice note, peer quality preference, and chunked file offer.
 3. **Layer 3 — Real-Time Media Frames (RFC 9605 SFrame)**: Encrypts every individual audio and video frame with `AES_256_GCM_SHA512_128` *before* handing it to **Media over QUIC (`moq-lite-07`)**.
-   - Caller and callee each generate an independent 32-byte `CallMediaSecret` (`tx_secret` / `rx_secret`), domain-separated for audio (`scytale-sframe-audio-v1`) and video (`scytale-sframe-video-v1`).
+   - Caller and callee each generate an independent 32-byte `CallMediaSecret` (`tx_secret` / `rx_secret`), domain-separated for audio (`kybercall-sframe-audio-v1`) and video (`kybercall-sframe-video-v1`).
    - Media keys rotate seamlessly mid-call via `CallMediaKeyRotate` (incremented `KID` + 3-second dual-key overlap grace window) and enforce a 256-frame sliding replay window.
-4. **Chunked Large-File AEAD (`scytale-crypto::file_cipher`)**: Encrypts files `> 4 MiB` in 256 KiB chunks with AES-256-GCM + XOR-derived nonces + chunk/transfer-bound AAD + full-file SHA-256, keeping file keys exclusively inside Layer 2 (`libsignal`) and SQLCipher.
+4. **Chunked Large-File AEAD (`kybercall-crypto::file_cipher`)**: Encrypts files `> 4 MiB` in 256 KiB chunks with AES-256-GCM + XOR-derived nonces + chunk/transfer-bound AAD + full-file SHA-256, keeping file keys exclusively inside Layer 2 (`libsignal`) and SQLCipher.
 
 ### QUIC ↔ Signal Channel Binding (Anti-MITM)
 To guarantee that the remote Iroh transport peer is cryptographically bound to the Signal identity (preventing unknown-key-share or relay substitution attacks):
 1. Caller includes a random 32-byte `offer_nonce` and `caller_iroh_endpoint_id` inside the `libsignal`-encrypted `CallOffer`.
 2. Callee generates a 32-byte `answer_nonce` and computes:
    ```text
-   binding_input = "scytale-channel-bind-v1"
+   binding_input = "kybercall-channel-bind-v1"
                    || min(ep_a, ep_b) || max(ep_a, ep_b)
                    || call_id || offer_nonce || answer_nonce
    binding_mac   = HMAC-SHA256(answer_sframe_base_key, binding_input)
@@ -209,7 +209,7 @@ sequenceDiagram
     Note over A: 3. Wait up to 3s for local Home Relay readiness (if relays configured)
     Note over A: 4. Resolve peer EndpointAddr (card hints + profile relays + home relay + mDNS/Pkarr)
 
-    A->>Rel: QUIC Control Dial (ALPN /scytale/ctrl/1, 20s timeout)
+    A->>Rel: QUIC Control Dial (ALPN /kybercall/ctrl/1, 20s timeout)
     Rel->>B: Forward encrypted QUIC packets to Device B EndpointId
     Note over A,B: Iroh concurrently attempts UDP hole-punching to upgrade to direct P2P
 
@@ -224,13 +224,13 @@ sequenceDiagram
     Note over B: Verify moq_auth_token matches active call -> Accept MoQ Session
 
     par Real-Time Bidirectional Encrypted Media
-        A->>B: MoQ Broadcast scytale/{call_id}/{prefix} (audio/opus-sframe + video/h264-sframe)
-        B->>A: MoQ Broadcast scytale/{call_id}/{prefix} (audio/opus-sframe + video/h264-sframe)
+        A->>B: MoQ Broadcast kybercall/{call_id}/{prefix} (audio/opus-sframe + video/h264-sframe)
+        B->>A: MoQ Broadcast kybercall/{call_id}/{prefix} (audio/opus-sframe + video/h264-sframe)
     end
 
     opt Mid-Call Video Quality Tuning & Key Rotation
         Note over A: Adjust H.264 resolution/bitrate/exposure/tint/LUT live without restarting call
-        A->>B: Encrypted CallMediaKeyRotate (new KID + secret over /scytale/ctrl/1)
+        A->>B: Encrypted CallMediaKeyRotate (new KID + secret over /kybercall/ctrl/1)
         Note over A,B: Switch SFrame KID seamlessly with 3s overlap grace window
     end
 
@@ -262,7 +262,7 @@ To prevent either the caller or callee screen from dimming and locking during lo
 - **Triple-Layer Keep-Awake**:
   1. `MainActivity` applies `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` reactively alongside synchronous + reactive `setShowWhenLocked(true)` / `setTurnScreenOn(true)` (handling incoming lockscreen handoff cleanly even before `onResume`).
   2. `ActiveCallScreen` binds `View.keepScreenOn` directly to the active Compose root view.
-  3. `IncomingCallActivity` sets `FLAG_KEEP_SCREEN_ON` for incoming video calls, and `ScytaleCallService` holds a ref-counted `PARTIAL_WAKE_LOCK` (`Scytale:ActiveCallCpu`) so background CPU/QUIC transport never throttles.
+  3. `IncomingCallActivity` sets `FLAG_KEEP_SCREEN_ON` for incoming video calls, and `KybercallCallService` holds a ref-counted `PARTIAL_WAKE_LOCK` (`Kybercall:ActiveCallCpu`) so background CPU/QUIC transport never throttles.
 
 ### CVE-2026-113380 Hardened Immediate Hangup
 When a user hangs up:
@@ -274,7 +274,7 @@ When a user hangs up:
 
 ## 5. Serverless E2EE Chat, Group Mesh, Voice Notes & Offline Delivery Queue
 
-Scytale supports 1:1 chats, **serverless E2EE group chats**, and **asynchronous AAC-LC voice notes** using the exact same `libsignal` PQXDH + Double Ratchet sessions over `/scytale/ctrl/1` — with **zero group servers or message brokers**.
+Kybercall supports 1:1 chats, **serverless E2EE group chats**, and **asynchronous AAC-LC voice notes** using the exact same `libsignal` PQXDH + Double Ratchet sessions over `/kybercall/ctrl/1` — with **zero group servers or message brokers**.
 
 ```mermaid
 sequenceDiagram
@@ -285,11 +285,11 @@ sequenceDiagram
 
     A->>DB_A: Persist GroupMessage (+ optional voice note / attachment <= 4 MiB)
     par Pairwise libsignal Fan-Out (Zero Central Group Server)
-        Note over A,B: Dial /scytale/ctrl/1 -> Succeeds
+        Note over A,B: Dial /kybercall/ctrl/1 -> Succeeds
         A->>B: libsignal ChatEnvelope (group_id, roster, text/voice_duration_ms/bytes)
         B-->>A: Encrypted DeliveryReceipt -> Mark Delivered
     and Offline Peer Handling
-        Note over A,C: Dial /scytale/ctrl/1 -> Peer Offline (Aborts BEFORE Ratchet Advance)
+        Note over A,C: Dial /kybercall/ctrl/1 -> Peer Offline (Aborts BEFORE Ratchet Advance)
         A->>DB_A: Enqueue (target_peer=C, message_id, group_id) in pending_deliveries
     end
 
@@ -307,13 +307,13 @@ sequenceDiagram
   1. That peer opens an authenticated incoming QUIC connection (matching its Ed25519 `EndpointId`),
   2. The local device's Iroh home relay reconnects,
   3. Android `ConnectivityManager` reports a network switch (Wi-Fi ↔ Cellular), or
-  4. The user resumes Scytale into the foreground.
+  4. The user resumes Kybercall into the foreground.
 
 ---
 
-## 6. Photo Quality, EXIF Stripping, Peer Hints & Chunked E2EE File Transfer (`/scytale/file/1`)
+## 6. Photo Quality, EXIF Stripping, Peer Hints & Chunked E2EE File Transfer (`/kybercall/file/1`)
 
-Scytale gives both senders and receivers complete control over **compression vs. uncompressed originals**, **metadata privacy**, and **large file transfers up to 100 MB** without requiring devices to lock into one rigid global setting.
+Kybercall gives both senders and receivers complete control over **compression vs. uncompressed originals**, **metadata privacy**, and **large file transfers up to 100 MB** without requiring devices to lock into one rigid global setting.
 
 ### A. Configurable Photo Quality, EXIF Pipeline & Advisory Peer Hints
 
@@ -335,7 +335,7 @@ flowchart TD
     RawCopy --> SizeCheck
 
     SizeCheck -->|"Yes (<= 4 MiB)"| Inline["Inline Signal ChatEnvelope + SQLCipher Blob (Max Wire 32 MiB)"]
-    SizeCheck -->|"No (4 MiB .. 100 MiB)"| Chunked["256 KiB AES-256-GCM Chunked Blob -> e2ee_blobs/ + /scytale/file/1 Offer"]
+    SizeCheck -->|"No (4 MiB .. 100 MiB)"| Chunked["256 KiB AES-256-GCM Chunked Blob -> e2ee_blobs/ + /kybercall/file/1 Offer"]
 ```
 
 - **Three Quality Tiers**:
@@ -347,7 +347,7 @@ flowchart TD
   - Changes broadcast immediately to online paired contacts via `ControlMessage::PeerMediaPreference` (tag 17) and are also piggybacked on every outgoing `ChatEnvelope` (`sender_preferred_photo_quality`, tag 22) so offline peers converge automatically on the next message.
   - Senders with **Respect Peer Quality Hints** enabled automatically stage photos at the peer's preferred tier, while keeping full override control via the 1-tap `Standard` / `HD` / `Original` chips in the preview bar.
 
-### B. Resumable Chunked E2EE File Transfer (`/scytale/file/1`) & Receiver Auto-Download Policy
+### B. Resumable Chunked E2EE File Transfer (`/kybercall/file/1`) & Receiver Auto-Download Policy
 
 ```mermaid
 sequenceDiagram
@@ -360,14 +360,14 @@ sequenceDiagram
     Note over A: File > 4 MiB (up to 100 MiB)
     A->>BlobA: Stream 256 KiB chunks -> AES-256-GCM (XOR nonce + bound AAD) + SHA-256
     Note over A: Save transfer key/nonce/SHA-256 in SQLCipher file_transfers & shred staging file
-    A->>B: Signal ChatEnvelope FileOffer (/scytale/ctrl/1: transfer_id, file_key, nonce, sha256, <=32KB preview_jpeg)
+    A->>B: Signal ChatEnvelope FileOffer (/kybercall/ctrl/1: transfer_id, file_key, nonce, sha256, <=32KB preview_jpeg)
 
     Note over B: Persist offer in SQLCipher & render ChunkedFileOfferCard with preview thumbnail
     Note over B: Evaluate MediaPolicyEvaluator (Wi-Fi limit vs Cellular limit, 0 = Always ask)
 
     alt Under Auto-Download Limit OR User Taps Download
-        B->>A: Dial Iroh QUIC ALPN /scytale/file/1
-        B->>A: SCFT v1 Pull Request (transfer_id, start_chunk=received_chunks, HMAC-SHA256(file_key, ...))
+        B->>A: Dial Iroh QUIC ALPN /kybercall/file/1
+        B->>A: KCFT v1 Pull Request (transfer_id, start_chunk=received_chunks, HMAC-SHA256(file_key, ...))
         Note over A: Verify constant-time HMAC + QUIC EndpointId is paired recipient / group member
         A->>BlobA: O(1) Seek to start_chunk * (chunk_size + 16)
         loop Streaming Verified Chunks (O(1) RAM)
@@ -380,17 +380,17 @@ sequenceDiagram
 
     opt User Taps Open or Save to Gallery / Downloads
         B->>BlobB: Streaming decrypt_message_attachment_to_file (Zero-OOM)
-        Note over B: Share via FileProvider (cache/attachments/) OR write to MediaStore Pictures/Scytale / Downloads/Scytale
+        Note over B: Share via FileProvider (cache/attachments/) OR write to MediaStore Pictures/Kybercall / Downloads/Kybercall
     end
 ```
 
 ### Where Files Live on Disk
 | Storage Location | Encrypted? | Visible in Android Gallery? | Lifecycle & Cleanup |
 | :--- | :--- | :--- | :--- |
-| `filesDir/scytale_vault.sqlite` | **Yes** (SQLCipher AES-256, StrongBox/TEE KEK) | No (app-private) | Stores messages, voice notes, inline attachments (`≤ 4 MiB`), and chunk transfer keys |
+| `filesDir/kybercall_vault.sqlite` | **Yes** (SQLCipher AES-256, StrongBox/TEE KEK) | No (app-private) | Stores messages, voice notes, inline attachments (`≤ 4 MiB`), and chunk transfer keys |
 | `filesDir/e2ee_blobs/<id>.enc` | **Yes** (per-chunk AES-256-GCM) | No (app-private) | Stores encrypted chunks for files `> 4 MiB` up to `100 MiB` |
 | `cacheDir/attachments/` & `cacheDir/staging/` | Temporary plaintext only while staging or handing to external viewer | No (private cache) | Staging files shredded immediately after encrypt/save; export cache **auto-shredded on vault lock/background** (and via **Shred Export Cache Now**) |
-| `Pictures/Scytale/` & `Downloads/Scytale/` | Plaintext (user-requested export) | **Yes** (Android MediaStore) | Created **only** when the user explicitly taps **Save to Gallery / Downloads** |
+| `Pictures/Kybercall/` & `Downloads/Kybercall/` | Plaintext (user-requested export) | **Yes** (Android MediaStore) | Created **only** when the user explicitly taps **Save to Gallery / Downloads** |
 
 ---
 
@@ -409,13 +409,13 @@ flowchart TD
 
     WipePath --> W1["Manual WIPE / Failed-Unlock Limit / Dead-Man Inactivity Timer (7..30d)"]
     W1 --> W2["1. Synchronously Stop Calls, Mic/Camera, Voice Recorder & Foreground Services"]
-    W2 --> W3["2. Cancel All Notifications & Await ScytaleEngine.shutdown()"]
+    W2 --> W3["2. Cancel All Notifications & Await KybercallEngine.shutdown()"]
     W3 --> W4["3. 2-Pass Forensic Shred (SecureRandom + Zero + fsync) on Vault, e2ee_blobs, Caches, Logs & Wallpapers"]
-    W4 --> W5["4. Cryptographic Erasure: Delete Android Keystore KEK (org.scytale.app.vault.kek.v1) + Clear Prefs/DataStore"]
+    W4 --> W5["4. Cryptographic Erasure: Delete Android Keystore KEK (net.felicianoej.kybercall.vault.kek.v1) + Clear Prefs/DataStore"]
     W5 --> W6["5. Re-Bootstrap Fresh Blank Identity"]
 ```
 
-- **Why Both 2-Pass Shredding AND Keystore Deletion?** On flash storage (UFS/eMMC), controller wear-leveling can retain physical copies of overwritten blocks. Destroying the non-exportable hardware **Android Keystore KEK** (`org.scytale.app.vault.kek.v1`) provides **cryptographic erasure**, rendering any uncollected encrypted SQLCipher or `e2ee_blobs` pages permanently unreadable.
+- **Why Both 2-Pass Shredding AND Keystore Deletion?** On flash storage (UFS/eMMC), controller wear-leveling can retain physical copies of overwritten blocks. Destroying the non-exportable hardware **Android Keystore KEK** (`net.felicianoej.kybercall.vault.kek.v1`) provides **cryptographic erasure**, rendering any uncollected encrypted SQLCipher or `e2ee_blobs` pages permanently unreadable.
 - **Screen Shield (`FLAG_SECURE`)**: Independently toggleable in **Settings → Security & Self-Destruct** (and always enforced while the vault is locked) to prevent screenshots, screen recordings, and Android Recents thumbnails from capturing chat or call screens.
 
 ---
@@ -424,12 +424,12 @@ flowchart TD
 
 Home Wi-Fi routers and mobile carriers both place phones behind **NAT** (Network Address Translation — and on cellular, often **CGNAT / Symmetric NAT** plus **IPv6-only NAT64**). Inbound unsolicited UDP packets from the internet are normally dropped by those routers.
 
-Here is how Scytale + Iroh `1.7.0` reliably bridge **Cellular ↔ Home Wi-Fi** without opening router ports:
+Here is how Kybercall + Iroh `1.7.0` reliably bridge **Cellular ↔ Home Wi-Fi** without opening router ports:
 
 ```mermaid
 flowchart TD
     subgraph PhoneA["Device A (Cellular 5G / CGNAT / IPv6 NAT64)"]
-        JNI_A["ScytaleAndroidJni -> ConnectivityManager DNS64"]
+        JNI_A["KybercallAndroidJni -> ConnectivityManager DNS64"]
         EP_A["Iroh Endpoint A (Ed25519 ID A)"]
         JNI_A --> EP_A
     end
@@ -454,14 +454,14 @@ flowchart TD
 
 ### Step-by-Step Breakdown
 1. **Home Relay Registration (TCP 443)**: Both phones open a persistent **outbound** HTTPS/WebSocket connection to their configured Iroh relay (for example `https://usw1-1.relay.n0.iroh.link`) and authenticate their 32-byte `EndpointId`. Because the connection is outbound port 443, home firewalls and carrier NATs allow it through.
-2. **Android Cellular DNS (`ScytaleAndroidJni`)**: On startup, Scytale registers Android's `JavaVM` and `ApplicationContext` with Iroh's `n0-dns-resolver` (`install_android_jni_context`). This lets Iroh read live carrier DNS64 servers from `ConnectivityManager.getLinkProperties()` when on IPv6-only cellular networks, and automatically re-syncs whenever you switch between Wi-Fi and Cellular.
-3. **Instant Connectivity via Relay**: When Device A dials Device B, Iroh immediately sends encrypted QUIC handshake packets through the shared relay so calls, chats, and `/scytale/file/1` streams start right away — **even before hole-punching finishes**.
+2. **Android Cellular DNS (`KybercallAndroidJni`)**: On startup, Kybercall registers Android's `JavaVM` and `ApplicationContext` with Iroh's `n0-dns-resolver` (`install_android_jni_context`). This lets Iroh read live carrier DNS64 servers from `ConnectivityManager.getLinkProperties()` when on IPv6-only cellular networks, and automatically re-syncs whenever you switch between Wi-Fi and Cellular.
+3. **Instant Connectivity via Relay**: When Device A dials Device B, Iroh immediately sends encrypted QUIC handshake packets through the shared relay so calls, chats, and `/kybercall/file/1` streams start right away — **even before hole-punching finishes**.
 4. **QUIC Address Discovery (QAD) & Direct Hole-Punch Upgrade**:
    - Each phone probes the relay's QAD UDP port (default `7842`) to discover its external NAT-mapped `IP:port`.
    - Over the relay, both endpoints exchange encrypted Iroh DISCO hole-punching probes and send simultaneous UDP packets toward each other's public `IP:port`.
    - As soon as a direct UDP path responds, Iroh transparently migrates the live QUIC connection from **Relayed** to **Direct P2P** with zero dropped frames.
    - If a strict symmetric NAT or corporate firewall blocks direct UDP, traffic continues smoothly over the encrypted relay.
-5. **Zero-Restart Hot-Reload (`RelayMap::empty()`)**: Even when Scytale boots in **Zero-Server** mode, it binds Iroh with `RelayMode::Custom(RelayMap::empty())` — contacting zero external servers while keeping a dormant `RelayTransport` actor ready. Switching to any relay profile in **Network Connections** activates the relay live in under a second with zero app restart.
+5. **Zero-Restart Hot-Reload (`RelayMap::empty()`)**: Even when Kybercall boots in **Zero-Server** mode, it binds Iroh with `RelayMode::Custom(RelayMap::empty())` — contacting zero external servers while keeping a dormant `RelayTransport` actor ready. Switching to any relay profile in **Network Connections** activates the relay live in under a second with zero app restart.
 
 ### What Can a Relay See?
 | Visible to an Iroh Relay | Hidden from an Iroh Relay |
@@ -493,7 +493,7 @@ flowchart TD
     Auth --> A3["Bearer Token (Static Secret)"]
     Auth --> A4["QAD Port (Blank=7842, 0=Off, Custom)"]
 
-    Discovery --> D1["Local LAN mDNS (scytale-v1)"]
+    Discovery --> D1["Local LAN mDNS (kybercall-v1)"]
     Discovery --> D2["Public DNS / Pkarr (dns.iroh.link)"]
     Discovery --> D3["Custom Pkarr Publisher URL"]
 
@@ -511,7 +511,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Disabled (Zero-Server)** | Contacts **zero** external relays. Relies solely on direct IP connectivity and local Wi-Fi mDNS. | Local Wi-Fi / LAN calling, air-gapped networks, or VPN meshes (WireGuard/Tailscale) where devices reach each other directly. |
 | **Custom Only** | Connects **exclusively** to the relay URL(s) you add (e.g. `https://usw1-1.relay.n0.iroh.link`, a community Iroh Services relay, or your own self-hosted `iroh-relay`). | When you want full control over which relay handles traffic. **Important**: Both phones must either share a relay URL in their profile *or* enable **Public DNS / Pkarr Lookup** so they can find each other's home relay. |
-| **Default + Custom** | Connects to Iroh's 4 built-in global public relays (`use1-1`, `usw1-1`, `euc1-1`, `aps1-1`) plus any custom relays you add, picking the lowest-latency home relay automatically. Scytale also attaches all 4 default relay URLs as rendezvous candidates when dialing. | Easiest out-of-the-box setup for calling across cellular and home Wi-Fi anywhere in the world. |
+| **Default + Custom** | Connects to Iroh's 4 built-in global public relays (`use1-1`, `usw1-1`, `euc1-1`, `aps1-1`) plus any custom relays you add, picking the lowest-latency home relay automatically. Kybercall also attaches all 4 default relay URLs as rendezvous candidates when dialing. | Easiest out-of-the-box setup for calling across cellular and home Wi-Fi anywhere in the world. |
 
 ### B. Per-Relay Authentication & QAD Port Options
 
@@ -527,11 +527,11 @@ When adding or editing a custom Iroh relay, you can configure:
 
 | Option | How It Works | Privacy & Trade-Off |
 | :--- | :--- | :--- |
-| **Local LAN mDNS (`scytale-v1`)** | Broadcasts and listens on local Wi-Fi multicast DNS. Zero internet traffic. | Instant discovery on the same Wi-Fi/LAN; does not cross the public internet. |
+| **Local LAN mDNS (`kybercall-v1`)** | Broadcasts and listens on local Wi-Fi multicast DNS. Zero internet traffic. | Instant discovery on the same Wi-Fi/LAN; does not cross the public internet. |
 | **Public DNS / Pkarr Lookup** | Mirrors Iroh's `N0` discovery: publishes signed Endpoint records via HTTPS `PkarrPublisher` to `dns.iroh.link` and resolves peers via `PkarrResolver` + `DnsAddressLookup`. | Allows two devices on **different** relays (e.g., US-East and EU-Central) to automatically find each other's current home relay. Shares your `EndpointId` → home relay mapping with `dns.iroh.link`. |
 | **Custom Pkarr / DHT URL** | Publishes and resolves signed Pkarr records against your own HTTP Pkarr relay instead of `dns.iroh.link`. | Self-hosted global peer discovery without depending on `n0` infrastructure. |
 
-> **How Scytale Resolves a Peer When Dialing (`resolve_peer_addr`)**:
+> **How Kybercall Resolves a Peer When Dialing (`resolve_peer_addr`)**:
 > 1. Cached direct address hint (if present)
 > 2. Any HTTP/HTTPS relay hints embedded in the contact's `ContactCard`
 > 3. Enabled custom relays in your active profile (+ n0 default relays if using `Default + Custom`)
@@ -543,14 +543,14 @@ When adding or editing a custom Iroh relay, you can configure:
 Optional WebSocket relays used alongside direct QUIC dialing for best-effort signaling and small encrypted envelopes (`<= 48 KiB`):
 - **Nostr Relay (`wss://...`)**: Wraps each `libsignal` `WireEnvelope` inside a Nostr ephemeral event (`kind 21059`), signed with a single-use **ephemeral secp256k1 key** and addressed to an **hourly rotating blinded rendezvous tag** `HKDF-SHA256(pair_tag_secret, floor(unix_secs / 3600))`.
 - **Custom WebSocket (`wss://...`)**: Connects to a custom WebSocket signaling server with optional **Custom HTTP Headers** (`Header-Name: value`, one per line).
-- **Direct Peer Only**: No external signaling relay is used; all call control, chats, groups, and file offers travel directly over Iroh QUIC (`/scytale/ctrl/1`).
+- **Direct Peer Only**: No external signaling relay is used; all call control, chats, groups, and file offers travel directly over Iroh QUIC (`/kybercall/ctrl/1`).
 
 ### E. Privacy, Proxy, Background Reachability & Profile Sharing
 
 - **Force Relay Only** (`force_relay_only`): Stored in the `NetworkProfile` and validated to require at least one enabled Iroh relay (trades direct hole-punch latency for hiding your public IP from peers).
 - **SOCKS5 Proxy** (`socks5_proxy`): Optional proxy URI (e.g., `socks5h://127.0.0.1:9050` for Tor/Orbot).
-- **Always-Reachable Mode** (`Settings → Always-Reachable Mode`): Runs a lightweight persistent Foreground Service keeping the Iroh relay socket alive so calls, messages, voice notes, and group notifications arrive reliably even while Scytale is backgrounded or the screen is locked — with zero Google FCM push servers.
-- **Sharing Profiles (`scytale-net://` QR & JSON)**: Export any `NetworkProfile` as a scannable QR code or `scytale-net://profile?v=1&d=...` URI. **Secret-Safe by Default**: strips `auth_secret` values and sensitive headers (`Authorization`, `X-API-Key`, `Cookie`, etc.) unless you explicitly toggle **"Include secrets"**.
+- **Always-Reachable Mode** (`Settings → Always-Reachable Mode`): Runs a lightweight persistent Foreground Service keeping the Iroh relay socket alive so calls, messages, voice notes, and group notifications arrive reliably even while Kybercall is backgrounded or the screen is locked — with zero Google FCM push servers.
+- **Sharing Profiles (`kybercall-net://` QR & JSON)**: Export any `NetworkProfile` as a scannable QR code or `kybercall-net://profile?v=1&d=...` URI. **Secret-Safe by Default**: strips `auth_secret` values and sensitive headers (`Authorization`, `X-API-Key`, `Cookie`, etc.) unless you explicitly toggle **"Include secrets"**.
 
 ---
 
@@ -571,5 +571,5 @@ Open **Settings → How-To Guides** for both plain-English walkthroughs and tech
 2. **`iroh relay ... authentication denied: ...`** — check your relay's **Auth Mode** (`None` vs `Iroh Services API Key` vs `Bearer Token`) in **Network Connections**.
 3. **`call ... dialing peer=... via relays=[...] local_relays=[...]`** — shows exact relay URLs dialed and whether your local relay was connected.
 4. **`flushing N queued offline item(s)`** — confirms asynchronous offline messages, group items, or voice notes are draining automatically on reconnect.
-5. **`file pull authenticated transfer=...`** — confirms chunked E2EE `/scytale/file/1` transfer is streaming and verifying per-chunk AES-256-GCM tags.
+5. **`file pull authenticated transfer=...`** — confirms chunked E2EE `/kybercall/file/1` transfer is streaming and verifying per-chunk AES-256-GCM tags.
 6. **`H.264 decoder started: c2.*`** — verifies hardware `MediaCodec` pipeline initialization; run **H.264 Loopback Diagnostic** in Settings to benchmark local encoder/decoder performance.

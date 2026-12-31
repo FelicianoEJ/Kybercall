@@ -16,5 +16,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Scytale"
+rootProject.name = "Kybercall"
 include(":app")

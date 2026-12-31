@@ -9,12 +9,12 @@ val generatedUniffiDir = layout.buildDirectory.dir("generated/uniffi/kotlin")
 val jniLibsDir = projectDir.resolve("src/main/jniLibs")
 
 android {
-    namespace = "org.scytale.app"
+    namespace = "net.felicianoej.kybercall"
     compileSdk = 36
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = "org.scytale.app"
+        applicationId = "net.felicianoej.kybercall"
         minSdk = 26
         targetSdk = 35
         versionCode = 110
@@ -73,11 +73,11 @@ android {
     }
 }
 
-val abisList = ((findProperty("scytale.abis") as String?) ?: "arm64-v8a,x86_64")
+val abisList = ((findProperty("kybercall.abis") as String?) ?: "arm64-v8a,x86_64")
     .split(",")
     .map { it.trim() }
     .filter { it.isNotEmpty() }
-val isRustRelease = (findProperty("scytale.rustRelease") as String?) == "true"
+val isRustRelease = (findProperty("kybercall.rustRelease") as String?) == "true"
 
 fun abiToRustTriple(abi: String): String = when (abi) {
     "arm64-v8a" -> "aarch64-linux-android"
@@ -87,20 +87,20 @@ fun abiToRustTriple(abi: String): String = when (abi) {
 
 val buildRustAndroid by tasks.registering(Exec::class) {
     group = "rust"
-    description = "Cross-compile libscytale_ffi.so for 64-bit Android (arm64-v8a + x86_64) with 16 KB page alignment"
+    description = "Cross-compile libkybercall_ffi.so for 64-bit Android (arm64-v8a + x86_64) with 16 KB page alignment"
     workingDir = rustWorkspaceDir
     val existingRustFlags = System.getenv("RUSTFLAGS") ?: ""
     val pageAlignFlags = "-C link-arg=-Wl,-z,max-page-size=16384"
     environment("RUSTFLAGS", "$existingRustFlags $pageAlignFlags".trim())
     environment(
         "LIBSQLITE3_FLAGS",
-        "-DSQLCIPHER_CRYPTO_CUSTOM=scytale_sqlcipher_provider_setup"
+        "-DSQLCIPHER_CRYPTO_CUSTOM=kybercall_sqlcipher_provider_setup"
     )
 
     val abiArgs = abisList.flatMap { listOf("-t", it) }
     val cmd = mutableListOf("cargo", "ndk")
     cmd.addAll(abiArgs)
-    cmd.addAll(listOf("--platform", "26", "-o", jniLibsDir.absolutePath, "build", "-p", "scytale-ffi"))
+    cmd.addAll(listOf("--platform", "26", "-o", jniLibsDir.absolutePath, "build", "-p", "kybercall-ffi"))
     if (isRustRelease) cmd.add("--release")
     commandLine(cmd)
 
@@ -125,9 +125,9 @@ val buildRustAndroid by tasks.registering(Exec::class) {
 
         jniLibsDir.listFiles()?.filter { it.isDirectory }?.forEach { abiDir ->
             abiDir.listFiles()?.forEach { so ->
-                if (so.extension == "so" && so.name != "libscytale_ffi.so") {
+                if (so.extension == "so" && so.name != "libkybercall_ffi.so") {
                     so.delete()
-                } else if (so.name == "libscytale_ffi.so" && llvmStrip != null) {
+                } else if (so.name == "libkybercall_ffi.so" && llvmStrip != null) {
                     val proc = ProcessBuilder(llvmStrip.absolutePath, "--strip-unneeded", so.absolutePath)
                         .inheritIO()
                         .start()
@@ -148,7 +148,7 @@ val generateUniffiKotlin by tasks.registering(Exec::class) {
     val outDir = generatedUniffiDir.get().asFile
     val profileDir = if (isRustRelease) "release" else "debug"
     val firstTriple = abiToRustTriple(abisList.first())
-    val unstrippedAndroidSo = rustWorkspaceDir.resolve("target/$firstTriple/$profileDir/libscytale_ffi.so")
+    val unstrippedAndroidSo = rustWorkspaceDir.resolve("target/$firstTriple/$profileDir/libkybercall_ffi.so")
     doFirst { outDir.mkdirs() }
     commandLine(
         "cargo", "run", "-p", "uniffi-bindgen-cli", "--",
@@ -159,7 +159,7 @@ val generateUniffiKotlin by tasks.registering(Exec::class) {
     )
 }
 
-val skipRustBuild = (findProperty("scytale.skipRustBuild") as String?) == "true"
+val skipRustBuild = (findProperty("kybercall.skipRustBuild") as String?) == "true"
 if (!skipRustBuild) {
     tasks.matching { it.name == "preBuild" }.configureEach {
         dependsOn(generateUniffiKotlin, buildRustAndroid)

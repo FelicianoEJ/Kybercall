@@ -1,4 +1,4 @@
 [env]
-# Route SQLCipher's crypto provider to Scytale's pure-Rust RustCrypto implementation
-# in `scytale-storage`, eliminating OpenSSL, Perl, and GNU Make across Windows/macOS/Linux/Android.
-LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=scytale_sqlcipher_provider_setup"
+# Route SQLCipher's crypto provider to Kybercall's pure-Rust RustCrypto implementation
+# in `kybercall-storage`, eliminating OpenSSL, Perl, and GNU Make across Windows/macOS/Linux/Android.
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=kybercall_sqlcipher_provider_setup"

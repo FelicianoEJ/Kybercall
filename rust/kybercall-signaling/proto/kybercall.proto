@@ -1,0 +1,158 @@
+syntax = "proto3";
+
+package kybercall.v1;
+
+// Outer wire envelope sent over Iroh control stream (/kybercall/ctrl/1)
+// or wrapped inside an ephemeral-key Nostr/WS signaling event.
+message WireEnvelope {
+  uint32 version = 1;
+  bytes sender_identity_key = 2; // 33-byte Signal IdentityKey
+  uint32 sender_device_id = 3;
+  CiphertextKind ciphertext_kind = 4;
+  bytes signal_ciphertext = 5;   // PreKeySignalMessage or SignalMessage bytes
+  uint64 sent_at_ms = 6;
+}
+
+enum CiphertextKind {
+  CIPHERTEXT_KIND_UNSPECIFIED = 0;
+  CIPHERTEXT_KIND_PREKEY = 1;
+  CIPHERTEXT_KIND_WHISPER = 2;
+}
+
+// Plaintext payload encrypted end-to-end inside Signal Protocol.
+message ControlMessage {
+  string message_id = 1;
+  oneof payload {
+    CallOffer call_offer = 10;
+    CallAnswer call_answer = 11;
+    CallMediaKeyRotate media_key_rotate = 12;
+    CallStateUpdate state_update = 13;
+    CallHangup call_hangup = 14;
+    PreKeyReplenish prekey_replenish = 15;
+    ChatEnvelope chat_envelope = 16;
+    PeerMediaPreference peer_media_preference = 17;
+  }
+}
+
+// Advisory peer preference telling contacts what photo quality this device prefers to receive.
+message PeerMediaPreference {
+  // 0 = NoPreference, 1 = PreferStandard (1600px JPEG), 2 = PreferHigh (2560px JPEG), 3 = PreferOriginal
+  uint32 preferred_photo_quality = 1;
+  // Advisory inline/auto-download threshold in MB (informational hint).
+  uint32 preferred_max_inline_mb = 2;
+  uint64 updated_at_ms = 3;
+}
+
+message CallOffer {
+  string call_id = 1;
+  bool with_video = 2;
+  bytes sframe_tx_key = 3;         // 32-byte fresh base secret for caller -> callee media
+  uint64 sframe_key_id = 4;
+  bytes caller_iroh_endpoint_id = 5; // 32-byte Ed25519 Iroh EndpointId
+  bytes channel_binding_nonce = 6;   // 32-byte random nonce
+  bytes moq_auth_token = 7;          // 32-byte per-call MoQ SETUP token
+  repeated string codec_caps = 8;    // e.g. ["opus", "h264"]
+}
+
+message CallAnswer {
+  string call_id = 1;
+  bool accepted = 2;
+  bool with_video = 3;
+  bytes sframe_tx_key = 4;         // 32-byte fresh base secret for callee -> caller media
+  uint64 sframe_key_id = 5;
+  bytes callee_iroh_endpoint_id = 6;
+  bytes channel_binding_nonce = 7;
+  bytes channel_binding_mac = 8;   // HMAC-SHA256 binding Signal identity <-> Iroh endpoints
+}
+
+message CallMediaKeyRotate {
+  string call_id = 1;
+  uint64 new_key_id = 2;
+  bytes new_sframe_tx_key = 3;
+}
+
+message CallStateUpdate {
+  string call_id = 1;
+  bool audio_muted = 2;
+  bool video_enabled = 3;
+}
+
+message CallHangup {
+  string call_id = 1;
+  HangupReason reason = 2;
+}
+
+enum HangupReason {
+  HANGUP_REASON_UNSPECIFIED = 0;
+  HANGUP_REASON_NORMAL = 1;
+  HANGUP_REASON_DECLINED = 2;
+  HANGUP_REASON_BUSY = 3;
+  HANGUP_REASON_TIMEOUT = 4;
+  HANGUP_REASON_IDENTITY_MISMATCH = 5;
+}
+
+message OneTimePreKeyProto {
+  uint32 key_id = 1;
+  bytes public_key = 2;
+}
+
+message KyberPreKeyProto {
+  uint32 key_id = 1;
+  bytes public_key = 2;
+  bytes signature = 3;
+}
+
+message PreKeyReplenish {
+  uint32 signed_prekey_id = 1;
+  bytes signed_prekey_public = 2;
+  bytes signed_prekey_signature = 3;
+  KyberPreKeyProto kyber_last_resort = 4;
+  repeated OneTimePreKeyProto one_time_prekeys = 5;
+}
+
+// End-to-end encrypted Signal Protocol 1:1 & group text, photo, voice note, document,
+// chunked E2EE file offer, & receipt container.
+message ChatEnvelope {
+  string thread_id = 1;
+  string text_utf8 = 2;
+  uint64 sent_at_ms = 3;
+  bool is_delivery_receipt = 4;
+  string ack_message_id = 5;
+  string attachment_name = 6;
+  string attachment_mime = 7;
+  bytes attachment_bytes = 8;
+  uint64 attachment_size = 9;
+  string group_id = 10;
+  string group_name = 11;
+  repeated string group_member_peer_ids = 12;
+  uint32 voice_duration_ms = 13;
+  bool is_group_control = 14;
+  string group_control_action = 15;
+  // Option 2: Chunked E2EE file transfer offer (pull over ALPN /kybercall/file/1).
+  string file_transfer_id = 16;
+  bytes file_key = 17;          // 32-byte per-file AES-256-GCM key
+  bytes file_nonce = 18;        // 12-byte base nonce
+  bytes file_sha256 = 19;       // 32-byte plaintext SHA-256 digest
+  uint32 file_chunk_size = 20;  // plaintext chunk size in bytes (default 262144)
+  bytes file_preview_jpeg = 21; // optional <= 24 KB thumbnail preview for images
+  // Option 3: Piggybacked advisory incoming photo quality preference of the sender.
+  uint32 sender_preferred_photo_quality = 22;
+}
+
+// Serverless out-of-band pairing card (QR / kybercall://pair?v=1&d=...).
+message ContactCardProto {
+  uint32 version = 1;
+  string display_name = 2;
+  bytes identity_key = 3;
+  uint32 registration_id = 4;
+  uint32 device_id = 5;
+  bytes iroh_endpoint_id = 6;
+  uint32 signed_prekey_id = 7;
+  bytes signed_prekey_public = 8;
+  bytes signed_prekey_signature = 9;
+  // Populated in full-offline pairing cards; omitted in compact QR cards when hash-pinned.
+  KyberPreKeyProto kyber_prekey = 10;
+  bytes kyber_prekey_sha256 = 11;
+  repeated string relay_hints = 12; // Optional peer Iroh/Nostr relay hints
+  bytes pair_tag_secret = 13;       // 32-byte shared secret for blinded serverless ringing tags
+}
