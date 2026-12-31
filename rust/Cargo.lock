@@ -1619,15 +1619,6 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hkdf"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
-dependencies = [
- "hmac 0.12.1",
-]
-
-[[package]]
-name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
@@ -2490,7 +2481,7 @@ dependencies = [
  "aes-gcm",
  "async-trait",
  "hex",
- "hkdf 0.12.4",
+ "hkdf",
  "hmac 0.12.1",
  "libsignal-protocol",
  "rand 0.9.5",
@@ -2549,7 +2540,7 @@ dependencies = [
  "data-encoding",
  "futures-util",
  "hex",
- "hkdf 0.12.4",
+ "hkdf",
  "hmac 0.12.1",
  "iroh",
  "iroh-mdns-sd",
@@ -2779,7 +2770,7 @@ dependencies = [
  "derive_more",
  "displaydoc",
  "hex",
- "hkdf 0.13.0",
+ "hkdf",
  "hmac 0.13.0",
  "indexmap",
  "itertools",
@@ -4337,7 +4328,7 @@ dependencies = [
  "cipher",
  "ctr",
  "getrandom 0.4.4",
- "hkdf 0.13.0",
+ "hkdf",
  "log",
  "sha2 0.11.3",
  "thiserror 2.0.24",
@@ -4431,7 +4422,7 @@ dependencies = [
  "derive_more",
  "displaydoc",
  "ghash",
- "hkdf 0.13.0",
+ "hkdf",
  "hmac 0.13.0",
  "hpke-rs",
  "hpke-rs-crypto",
@@ -4599,7 +4590,7 @@ source = "git+https://github.com/signalapp/SparsePostQuantumRatchet.git?tag=v1.7
 dependencies = [
  "cpufeatures 0.3.2",
  "hax-lib 0.5.1",
- "hkdf 0.13.0",
+ "hkdf",
  "libcrux-hmac",
  "libcrux-ml-kem",
  "log",
