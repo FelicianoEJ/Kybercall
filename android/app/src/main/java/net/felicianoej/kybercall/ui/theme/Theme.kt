@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
@@ -33,12 +34,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import net.felicianoej.kybercall.R
 
 val KybercallObsidian = Color(0xFF0A0F14)
 val KybercallSurface = Color(0xFF121A22)
@@ -501,3 +504,28 @@ private fun AuroraMeshBackdrop(
         )
     }
 }
+
+/**
+ * Renders the vector Kybercall Quantum Hex Call mark clipped to a rounded squircle with a crisp
+ * glass rim so brand headers stay razor-sharp at every density and theme mode.
+ */
+@Composable
+fun KybercallLogoBadge(
+    modifier: Modifier = Modifier,
+    size: Dp = 40.dp,
+    contentDescription: String? = "Kybercall",
+) {
+    val shape = RoundedCornerShape(percent = 24)
+    val glass = LocalKybercallGlassStyle.current
+    val rimColor = if (glass.isLight) Color(0x2E0F172A) else Color(0x3DFFFFFF)
+    Image(
+        painter = painterResource(id = R.drawable.ic_kybercall_launcher),
+        contentDescription = contentDescription,
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+            .border(width = 1.dp, color = rimColor, shape = shape)
+    )
+}
+

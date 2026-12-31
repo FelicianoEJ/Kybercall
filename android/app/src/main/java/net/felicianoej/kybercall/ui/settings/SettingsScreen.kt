@@ -357,10 +357,23 @@ fun SettingsScreen(
             // About, Privacy, Terms & Values
             KybercallGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("About, Privacy & Legal", style = MaterialTheme.typography.titleMedium, color = cs.primary)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        net.felicianoej.kybercall.ui.theme.KybercallLogoBadge(size = 38.dp)
+                        Column {
+                            Text("About, Privacy & Legal", style = MaterialTheme.typography.titleMedium, color = cs.primary)
+                            Text(
+                                text = "Kybercall v$rustVersion · net.felicianoej.kybercall",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
                     Text(
-                        text = "Kybercall v$rustVersion · net.felicianoej.kybercall · 64-bit Android (16 KB ELF aligned)",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "64-bit Android (arm64-v8a / x86_64 · 16 KB ELF aligned)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.onSurfaceVariant
                     )
                     Text(
                         text = "Licensed under GNU AGPL-3.0-only · https://www.felicianoej.net/ · Powered by signalapp/libsignal (PQXDH + Double Ratchet + SPQR) and RFC 9605 SFrame over moq-lite-07 / Iroh QUIC.",

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Android 13+ Material You monochrome silhouette -->
+    <path
+        android:pathData="M54,23 L80.85,38.5 L80.85,69.5 L54,85 L27.15,69.5 L27.15,38.5 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M41.3,37.34 C42.49,36.15 44.43,36.15 45.62,37.34 L49.94,41.66 C51.13,42.85 51.13,44.79 49.94,45.98 L47.46,48.46 C49.29,52.78 55.02,58.51 59.34,60.34 L61.82,57.86 C63.01,56.67 64.95,56.67 66.14,57.86 L70.46,62.18 C71.65,63.37 71.65,65.31 70.46,66.5 L67.54,69.42 C63.8,73.16 55.45,70.95 46.15,61.65 C36.85,52.35 34.64,44.0 38.38,40.26 Z" />
+</vector>

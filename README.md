@@ -1,8 +1,14 @@
-# Kybercall
+<p align="center">
+  <img src="docs/assets/kybercall-logo.svg" alt="Kybercall Logo" width="120" height="120" />
+</p>
 
-[![CI](https://github.com/FelicianoEJ/Kybercall/actions/workflows/ci.yml/badge.svg)](https://github.com/FelicianoEJ/Kybercall/actions/workflows/ci.yml)
-[![Release](https://github.com/FelicianoEJ/Kybercall/actions/workflows/release.yml/badge.svg)](https://github.com/FelicianoEJ/Kybercall/releases)
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+<h1 align="center">Kybercall</h1>
+
+<p align="center">
+  <a href="https://github.com/FelicianoEJ/Kybercall/actions/workflows/ci.yml"><img src="https://github.com/FelicianoEJ/Kybercall/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/FelicianoEJ/Kybercall/releases"><img src="https://github.com/FelicianoEJ/Kybercall/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL_v3-blue.svg" alt="License: AGPL v3" /></a>
+</p>
 
 **Kybercall** is an Android-first, serverless peer-to-peer (P2P) voice, video, messaging, group chat, and encrypted file transfer application secured end-to-end with [`signalapp/libsignal`](https://github.com/signalapp/libsignal) — with **zero central servers, zero phone numbers, zero telemetry, and zero tolerance for backdoors**.
 

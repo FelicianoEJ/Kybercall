@@ -354,14 +354,14 @@ class KybercallMessageNotifier(private val appContext: Context) {
             .build()
 
         val publicNotification = NotificationCompat.Builder(appContext, CHANNEL_MESSAGES)
-            .setSmallIcon(R.drawable.ic_kybercall_launcher)
+            .setSmallIcon(R.drawable.ic_kybercall_notification)
             .setContentTitle("Kybercall")
             .setContentText("New encrypted message")
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .build()
 
         val notification = NotificationCompat.Builder(appContext, CHANNEL_MESSAGES)
-            .setSmallIcon(R.drawable.ic_kybercall_launcher)
+            .setSmallIcon(R.drawable.ic_kybercall_notification)
             .setContentTitle(title)
             .setContentText(preview)
             .setWhen(timestampMs)
@@ -391,7 +391,7 @@ class KybercallMessageNotifier(private val appContext: Context) {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
                 val summary = NotificationCompat.Builder(appContext, CHANNEL_MESSAGES)
-                    .setSmallIcon(R.drawable.ic_kybercall_launcher)
+                    .setSmallIcon(R.drawable.ic_kybercall_notification)
                     .setContentTitle("Kybercall")
                     .setContentText("$totalUnread encrypted messages across $activeThreads chats")
                     .setCategory(NotificationCompat.CATEGORY_MESSAGE)

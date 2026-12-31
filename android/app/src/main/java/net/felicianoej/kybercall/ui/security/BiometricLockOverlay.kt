@@ -164,20 +164,7 @@ fun BiometricLockOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(68.dp)
-                        .clip(CircleShape)
-                        .background(cs.primary.copy(alpha = 0.16f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = null,
-                        tint = cs.primary,
-                        modifier = Modifier.size(34.dp)
-                    )
-                }
+                net.felicianoej.kybercall.ui.theme.KybercallLogoBadge(size = 68.dp)
 
                 Text(
                     text = "Kybercall Vault Locked",

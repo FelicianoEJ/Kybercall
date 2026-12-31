@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Transparent white monochrome status-bar notification silhouette -->
+    <path
+        android:pathData="M12.0,1.8 L20.84,6.9 L20.84,17.1 L12.0,22.2 L3.16,17.1 L3.16,6.9 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.75" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M7.68,6.34 C8.09,5.93 8.75,5.93 9.15,6.34 L10.62,7.8 C11.02,8.21 11.02,8.87 10.62,9.27 L9.78,10.12 C10.4,11.59 12.35,13.53 13.82,14.16 L14.66,13.31 C15.06,12.91 15.72,12.91 16.13,13.31 L17.6,14.78 C18.0,15.19 18.0,15.85 17.6,16.25 L16.6,17.24 C15.33,18.51 12.49,17.76 9.33,14.6 C6.17,11.44 5.42,8.6 6.69,7.33 Z" />
+</vector>

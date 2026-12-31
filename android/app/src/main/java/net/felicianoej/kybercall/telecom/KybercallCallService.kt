@@ -219,7 +219,7 @@ class KybercallCallService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_INCOMING)
-            .setSmallIcon(R.drawable.ic_kybercall_launcher)
+            .setSmallIcon(R.drawable.ic_kybercall_notification)
             .setContentTitle(peerAlias)
             .setContentText(if (withVideo) "Incoming E2EE Video Call" else "Incoming E2EE Voice Call")
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -262,7 +262,7 @@ class KybercallCallService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ONGOING)
-            .setSmallIcon(R.drawable.ic_kybercall_launcher)
+            .setSmallIcon(R.drawable.ic_kybercall_notification)
             .setContentTitle(peerAlias)
             .setContentText("End-to-End Encrypted · PQXDH + SFrame")
             .setCategory(NotificationCompat.CATEGORY_CALL)

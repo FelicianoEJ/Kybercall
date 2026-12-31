@@ -108,13 +108,19 @@ fun ContactsScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("Kybercall", style = MaterialTheme.typography.headlineSmall)
-                        Text(
-                            text = "Signal PQXDH · RFC 9605 SFrame",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = cs.primary
-                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        net.felicianoej.kybercall.ui.theme.KybercallLogoBadge(size = 34.dp)
+                        Column {
+                            Text("Kybercall", style = MaterialTheme.typography.headlineSmall)
+                            Text(
+                                text = "Signal PQXDH · RFC 9605 SFrame",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.primary
+                            )
+                        }
                     }
                 },
                 actions = {

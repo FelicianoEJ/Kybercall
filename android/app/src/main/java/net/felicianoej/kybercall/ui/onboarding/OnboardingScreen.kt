@@ -59,14 +59,9 @@ fun OnboardingScreen(
         Spacer(modifier = Modifier.height(12.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.Security,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(40.dp)
-            )
+            net.felicianoej.kybercall.ui.theme.KybercallLogoBadge(size = 48.dp)
             Column {
                 Text(
                     text = "Kybercall",

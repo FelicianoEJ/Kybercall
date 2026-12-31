@@ -71,7 +71,7 @@ class KybercallReachabilityService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_kybercall_launcher)
+            .setSmallIcon(R.drawable.ic_kybercall_notification)
             .setContentTitle("Kybercall P2P Listener Active")
             .setContentText("Profile: $profileLabel · Zero centralized push")
             .setOngoing(true)
