@@ -2459,7 +2459,7 @@ dependencies = [
 name = "kybercall-core"
 version = "1.2.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "futures-util",
  "hex",
@@ -2544,7 +2544,7 @@ name = "kybercall-signaling"
 version = "1.2.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "data-encoding",
  "futures-util",
@@ -2581,7 +2581,7 @@ version = "1.2.0"
 dependencies = [
  "aes",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "cbc",
  "hex",
  "hmac 0.13.0",
