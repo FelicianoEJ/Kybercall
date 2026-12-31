@@ -120,6 +120,19 @@ apksigner verify --print-certs --verbose kybercall-*-arm64-v8a.apk
 
 ---
 
+## Roadmap & Multi-Platform Plans
+
+Because ~75–80% of Kybercall lives in pure, zero-OpenSSL cross-platform Rust (`rust/kybercall-*` + UniFFI 0.33), future clients reuse the exact same `libsignal` PQXDH, SQLCipher, Iroh QUIC, SFrame/MoQ, and `/kybercall/file/1` core:
+
+1. **Android `v1.3.0` — Polish & Distribution**: R8 minification keep rules, F-Droid / IzzyOnDroid reproducible metadata, and app screenshots.
+2. **Linux Desktop Client**: Shared desktop UI shell over `kybercall-core`, PipeWire/CPAL audio, V4L2 + VA-API/OpenH264 video, `libsecret` vault key wrapping, Flatpak/AppImage.
+3. **Windows Desktop Client**: Shared desktop UI shell, WASAPI + AEC audio, Media Foundation H.264, DPAPI / Credential Manager vault key, signed MSIX installer.
+4. **iOS Client (iPhone & iPad)**: `aarch64-apple-ios` `XCFramework` + UniFFI Swift bindings, SwiftUI + CallKit + VideoToolbox, Secure Enclave Keychain, and zero-lock-in background reachability.
+
+See **[ROADMAP.md](ROADMAP.md)** and **[GitHub Milestones](https://github.com/FelicianoEJ/Kybercall/milestones)** for the full breakdown.
+
+---
+
 ## Documentation, Policies & Community
 
 | Document | Purpose |
@@ -127,10 +140,11 @@ apksigner verify --print-certs --verbose kybercall-*-arm64-v8a.apk
 | [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | Complete architecture guide with Mermaid diagrams covering session setup, 3-layer crypto, groups, `/kybercall/file/1`, biometrics/self-destruct, relays & NAT traversal |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Cryptographic design, channel binding, ALPN framing (`/kybercall/ctrl/1`, `moq-lite-07`, `/kybercall/file/1`), and serverless prekey lifecycle |
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Security guarantees, CVE-2026-113380 teardown hardening, EXIF/cache hygiene, and explicit P2P trade-offs |
+| [ROADMAP.md](ROADMAP.md) | Multi-platform porting roadmap (Linux Desktop, Windows Desktop, iOS) and Android `v1.3.0` plans |
 | [VALUES.md](VALUES.md) | Our non-negotiable privacy, security, user-sovereignty, and zero-backdoor principles |
 | [PRIVACY_POLICY.md](PRIVACY_POLICY.md) | Zero-collection privacy policy, local encrypted storage, permissions, and relay trade-offs (also embedded offline inside the app) |
 | [TERMS_OF_USE.md](TERMS_OF_USE.md) | Open-source usage terms, no-911 emergency call notice, and serverless custody disclaimers (also embedded offline inside the app) |
-| [SECURITY.md](SECURITY.md) | Private vulnerability reporting, zero-backdoors pledge, and cryptographic audit scope |
+| [SECURITY.md](SECURITY.md) | Private vulnerability reporting, official APK SHA-256 signing fingerprint, zero-backdoors pledge, and cryptographic audit scope |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to report bugs (with redacted logs), propose features, build locally, and open PRs |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards and reporting process (Contributor Covenant v2.1) |
 | [CHANGELOG.md](CHANGELOG.md) | Version-by-version release history |
